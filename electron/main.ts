@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, screen } from 'electron';
+import { app, BrowserWindow, clipboard, ClipboardItem, ipcMain, nativeImage, screen } from 'electron';
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -34,10 +34,276 @@ export interface IslandSettings {
 }
 
 const OVERLAY_WIDTH = 640;
-const OVERLAY_HEIGHT = 320;
+const OVERLAY_HEIGHT = 380;
 
+export interface ClipboardEntry {
+  id: string;
+  kind: 'text' | 'image' | 'files';
+  preview: string;
+  text?: string;
+  imageDataUrl?: string;
+  files?: string[];
+  pinned: boolean;
+  createdAt: number;
+  signature: string;
+}
+
+const MAX_CLIPBOARD_ITEMS = 50;
+let clipboardHistory: ClipboardEntry[] = [];
+let lastSeenSignature = '';
+let ignoreNextSignature = '';
+
+function getClipboardHistoryPath(): string {
+  return path.join(app.getPath('userData'), 'clipboard-history.json');
+}
+
+function loadClipboardHistory(): void {
+  try {
+    const raw = fs.readFileSync(getClipboardHistoryPath(), 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      clipboardHistory = parsed;
+    }
+  } catch {
+    clipboardHistory = [];
+  }
+}
+
+function saveClipboardHistory(): void {
+  try {
+    const dir = path.dirname(getClipboardHistoryPath());
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    // Only pinned items persist across app/computer restarts
+    const pinnedOnly = clipboardHistory.filter((entry) => entry.pinned);
+    fs.writeFileSync(getClipboardHistoryPath(), JSON.stringify(pinnedOnly), 'utf-8');
+  } catch {
+    // Ignore write errors
+  }
+}
+
+function parseDropFilesBuffer(buf: Buffer): string[] {
+  if (buf.length > 20) {
+    const offset = buf.readUInt32LE(0);
+    const isWide = buf.readUInt32LE(16) === 1;
+    if (offset < buf.length) {
+      const slice = buf.subarray(offset);
+      const decoded = isWide ? slice.toString('utf16le') : slice.toString('latin1');
+      const paths = decoded
+        .split('\0')
+        .map((s: string) => s.trim())
+        .filter((s: string) => s.length > 0);
+      if (paths.length > 0) return paths;
+    }
+  }
+  return [];
+}
+
+async function readCurrentClipboardSnapshot(): Promise<Omit<
+  ClipboardEntry,
+  'id' | 'pinned' | 'createdAt'
+> | null> {
+  try {
+    const items = await clipboard.read();
+    for (const item of items) {
+      // 1. Files (CF_HDROP / FileNameW / text/uri-list)
+      const hdropType = item.types.find((t) => t.includes('CF_HDROP'));
+      if (hdropType) {
+        const blob = (await item.getType(hdropType)) as Blob;
+        const buf = Buffer.from(await blob.arrayBuffer());
+        const files = parseDropFilesBuffer(buf);
+        if (files.length > 0) {
+          const first = path.basename(files[0]);
+          const preview = files.length === 1 ? first : `${first} (+${files.length - 1} more)`;
+          return {
+            kind: 'files',
+            preview,
+            files,
+            signature: `files:${files.join('|')}`,
+          };
+        }
+      }
+
+      const fileNameType = item.types.find((t) => t.includes('FileNameW'));
+      if (fileNameType) {
+        const blob = (await item.getType(fileNameType)) as Blob;
+        const buf = Buffer.from(await blob.arrayBuffer());
+        const filePath = buf.toString('utf16le').replace(/\0+$/, '').trim();
+        if (filePath.length > 0) {
+          return {
+            kind: 'files',
+            preview: path.basename(filePath),
+            files: [filePath],
+            signature: `files:${filePath}`,
+          };
+        }
+      }
+
+      const uriListType = item.types.find((t) => t === 'text/uri-list');
+      if (uriListType) {
+        const blob = (await item.getType(uriListType)) as Blob;
+        const raw = await blob.text();
+        const files = raw
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l.length > 0 && !l.startsWith('#'))
+          .map((u) => (u.startsWith('file:///') ? decodeURIComponent(u.slice(8)).replace(/\//g, '\\') : u));
+        if (files.length > 0) {
+          const first = path.basename(files[0]);
+          const preview = files.length === 1 ? first : `${first} (+${files.length - 1} more)`;
+          return {
+            kind: 'files',
+            preview,
+            files,
+            signature: `files:${files.join('|')}`,
+          };
+        }
+      }
+
+      // 2. Images
+      const imgType = item.types.find((t) => t === 'image/png' || t === 'image/jpeg');
+      if (imgType) {
+        const blob = (await item.getType(imgType)) as Blob;
+        const buf = Buffer.from(await blob.arrayBuffer());
+        if (buf.length > 0) {
+          const img = nativeImage.createFromBuffer(buf);
+          const size = img.getSize();
+          const dataUrl = `data:${imgType};base64,${buf.toString('base64')}`;
+          const sigSample = buf.subarray(0, Math.min(256, buf.length)).toString('base64');
+          return {
+            kind: 'image',
+            preview: size.width > 0 ? `Image (${size.width}×${size.height})` : 'Copied Image',
+            imageDataUrl: dataUrl,
+            signature: `image:${size.width}x${size.height}:${buf.length}:${sigSample}`,
+          };
+        }
+      }
+    }
+
+    // 3. Plain text
+    const text = await clipboard.readText();
+    if (text && text.trim().length > 0) {
+      const clean = text.trim();
+      const preview = clean.length > 90 ? `${clean.slice(0, 90)}…` : clean;
+      return {
+        kind: 'text',
+        preview,
+        text,
+        signature: `text:${text}`,
+      };
+    }
+  } catch {
+    // Ignore transient clipboard lock errors on Windows
+  }
+
+  return null;
+}
+
+function startClipboardWatcher(): void {
+  loadClipboardHistory();
+  let polling = false;
+
+  void readCurrentClipboardSnapshot().then((initial) => {
+    if (initial) {
+      lastSeenSignature = initial.signature;
+    }
+  });
+
+  setInterval(async () => {
+    if (polling) return;
+    polling = true;
+    try {
+      const snap = await readCurrentClipboardSnapshot();
+      if (!snap) return;
+      if (snap.signature === lastSeenSignature) return;
+      lastSeenSignature = snap.signature;
+
+      if (snap.signature === ignoreNextSignature) {
+        ignoreNextSignature = '';
+        return;
+      }
+
+      const existingIdx = clipboardHistory.findIndex((item) => item.signature === snap.signature);
+      let entry: ClipboardEntry;
+      if (existingIdx !== -1) {
+        const existing = clipboardHistory.splice(existingIdx, 1)[0];
+        entry = { ...existing, createdAt: Date.now() };
+      } else {
+        entry = {
+          ...snap,
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          pinned: false,
+          createdAt: Date.now(),
+        };
+      }
+
+      clipboardHistory.unshift(entry);
+      const pinned = clipboardHistory.filter((i) => i.pinned);
+      const unpinned = clipboardHistory.filter((i) => !i.pinned).slice(0, MAX_CLIPBOARD_ITEMS);
+      clipboardHistory = [...pinned, ...unpinned].sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        return b.createdAt - a.createdAt;
+      });
+
+      saveClipboardHistory();
+
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('island:clipboard-copied', entry);
+        mainWindow.webContents.send('island:clipboard-updated', clipboardHistory);
+      }
+    } finally {
+      polling = false;
+    }
+  }, 450);
+}
 let mainWindow: BrowserWindow | null = null;
+let dimmerWindow: BrowserWindow | null = null;
+let softwareBrightnessPct = 100;
 let bridgeProcess: ChildProcessWithoutNullStreams | null = null;
+
+function applySoftwareBrightness(pct: number): void {
+  softwareBrightnessPct = Math.max(15, Math.min(100, Math.round(pct)));
+  const opacity = ((100 - softwareBrightnessPct) / 85) * 0.72;
+
+  if (opacity <= 0.01) {
+    if (dimmerWindow && !dimmerWindow.isDestroyed()) {
+      dimmerWindow.hide();
+    }
+    return;
+  }
+
+  if (!dimmerWindow || dimmerWindow.isDestroyed()) {
+    const primary = screen.getPrimaryDisplay();
+    dimmerWindow = new BrowserWindow({
+      x: primary.bounds.x,
+      y: primary.bounds.y,
+      width: primary.bounds.width,
+      height: primary.bounds.height,
+      frame: false,
+      transparent: false,
+      backgroundColor: '#000000',
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      resizable: false,
+      movable: false,
+      focusable: false,
+      hasShadow: false,
+    });
+    dimmerWindow.setIgnoreMouseEvents(true, { forward: true });
+    dimmerWindow.setAlwaysOnTop(true, 'screen-saver');
+    dimmerWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    dimmerWindow.loadURL('data:text/html,<html><body style="margin:0;background:#000"></body></html>');
+  }
+
+  dimmerWindow.setOpacity(opacity);
+  if (!dimmerWindow.isVisible()) {
+    dimmerWindow.showInactive();
+  }
+  // Keep Adyber Island above the dimmer overlay
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.setAlwaysOnTop(true, 'screen-saver', 1);
+    mainWindow.moveTop();
+  }
+}
 
 function readCpuUsage(): () => number {
   let prev = os.cpus().map((c) => ({ ...c.times }));
@@ -69,13 +335,58 @@ function startWindowsBridge(): void {
     gpuPct: number;
     netDownBps: number;
     netUpBps: number;
+    volumePct: number;
+    brightnessPct: number;
+    wifiSsid: string;
+    wifiEnabled: boolean;
+    bluetoothCount: number;
+    bluetoothEnabled: boolean;
+    airplaneMode: boolean;
+    hotspotEnabled: boolean;
+    battery: { hasBattery: boolean; pct: number; charging: boolean };
     media: unknown;
   } = {
     gpuPct: 0,
     netDownBps: 0,
     netUpBps: 0,
+    volumePct: 50,
+    brightnessPct: -1,
+    wifiSsid: '',
+    wifiEnabled: false,
+    bluetoothCount: 0,
+    bluetoothEnabled: false,
+    airplaneMode: false,
+    hotspotEnabled: false,
+    battery: { hasBattery: false, pct: 100, charging: true },
     media: null,
   };
+
+  let latestWeather: { tempC: number; code: number } | null = null;
+  const refreshWeather = async () => {
+    try {
+      const geoRes = await fetch('https://ipapi.co/json/');
+      if (!geoRes.ok) return;
+      const geo = (await geoRes.json()) as { latitude?: number; longitude?: number };
+      if (typeof geo.latitude !== 'number' || typeof geo.longitude !== 'number') return;
+      const wRes = await fetch(
+        `https://api.open-meteo.com/v1/forecast?latitude=${geo.latitude}&longitude=${geo.longitude}&current_weather=true`
+      );
+      if (!wRes.ok) return;
+      const wJson = (await wRes.json()) as {
+        current_weather?: { temperature?: number; weathercode?: number };
+      };
+      if (typeof wJson.current_weather?.temperature === 'number') {
+        latestWeather = {
+          tempC: Math.round(wJson.current_weather.temperature),
+          code: wJson.current_weather.weathercode ?? 0,
+        };
+      }
+    } catch {
+      // Ignore offline/network errors
+    }
+  };
+  void refreshWeather();
+  const weatherTimer = setInterval(() => void refreshWeather(), 15 * 60 * 1000);
 
   bridgeProcess = spawn(
     'powershell.exe',
@@ -113,12 +424,23 @@ function startWindowsBridge(): void {
       gpuPct: latestBridgeData.gpuPct ?? 0,
       netDownBps: latestBridgeData.netDownBps ?? 0,
       netUpBps: latestBridgeData.netUpBps ?? 0,
+      volumePct: latestBridgeData.volumePct ?? 50,
+      brightnessPct: latestBridgeData.brightnessPct ?? -1,
+      wifiSsid: latestBridgeData.wifiSsid ?? '',
+      wifiEnabled: Boolean(latestBridgeData.wifiEnabled),
+      bluetoothCount: latestBridgeData.bluetoothCount ?? 0,
+      bluetoothEnabled: Boolean(latestBridgeData.bluetoothEnabled),
+      airplaneMode: Boolean(latestBridgeData.airplaneMode),
+      hotspotEnabled: Boolean(latestBridgeData.hotspotEnabled),
+      battery: latestBridgeData.battery ?? { hasBattery: false, pct: 100, charging: true },
+      weather: latestWeather,
       media: latestBridgeData.media ?? null,
     });
   }, 850);
 
   bridgeProcess.on('exit', () => {
     clearInterval(telemetryTimer);
+    clearInterval(weatherTimer);
     bridgeProcess = null;
   });
 }
@@ -290,7 +612,14 @@ app.whenReady().then(() => {
 
   ipcMain.on('island:quit', () => {
     bridgeProcess?.kill();
+    if (dimmerWindow && !dimmerWindow.isDestroyed()) {
+      dimmerWindow.close();
+    }
     app.quit();
+  });
+
+  ipcMain.on('island:set-software-brightness', (_event, pct: number) => {
+    applySoftwareBrightness(pct);
   });
 
   ipcMain.on('island:media-command', (_event, cmd: string) => {
@@ -299,8 +628,67 @@ app.whenReady().then(() => {
     }
   });
 
+  ipcMain.handle('island:get-clipboard', () => clipboardHistory);
+
+  ipcMain.handle('island:copy-clipboard-item', async (_event, id: string) => {
+    const item = clipboardHistory.find((entry) => entry.id === id);
+    if (!item) return false;
+    ignoreNextSignature = item.signature;
+    if (item.kind === 'text' && item.text !== undefined) {
+      await clipboard.writeText(item.text);
+      return true;
+    }
+    if (item.kind === 'image' && item.imageDataUrl) {
+      const base64 = item.imageDataUrl.split(',')[1];
+      if (!base64) return false;
+      const buf = Buffer.from(base64, 'base64');
+      await clipboard.write([
+        new ClipboardItem({ 'image/png': new Blob([buf], { type: 'image/png' }) }),
+      ]);
+      return true;
+    }
+    if (item.kind === 'files' && item.files && item.files.length > 0) {
+      const header = Buffer.alloc(20);
+      header.writeUInt32LE(20, 0);
+      header.writeUInt32LE(1, 16);
+      const body = Buffer.from(`${item.files.join('\0')}\0\0`, 'utf16le');
+      const hdropBuf = Buffer.concat([header, body]);
+      await clipboard.write([
+        new ClipboardItem({
+          'electron application/osclipboard;format="CF_HDROP"': new Blob([hdropBuf]),
+        }),
+      ]);
+      return true;
+    }
+    return false;
+  });
+
+  ipcMain.handle('island:toggle-pin-clipboard', (_event, id: string) => {
+    clipboardHistory = clipboardHistory
+      .map((entry) => (entry.id === id ? { ...entry, pinned: !entry.pinned } : entry))
+      .sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        return b.createdAt - a.createdAt;
+      });
+    saveClipboardHistory();
+    return clipboardHistory;
+  });
+
+  ipcMain.handle('island:delete-clipboard-item', (_event, id: string) => {
+    clipboardHistory = clipboardHistory.filter((entry) => entry.id !== id);
+    saveClipboardHistory();
+    return clipboardHistory;
+  });
+
+  ipcMain.handle('island:clear-clipboard', () => {
+    clipboardHistory = clipboardHistory.filter((entry) => entry.pinned);
+    saveClipboardHistory();
+    return clipboardHistory;
+  });
+
   createOverlayWindow();
   startWindowsBridge();
+  startClipboardWatcher();
 
   screen.on('display-metrics-changed', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;

@@ -45,7 +45,36 @@ export interface SystemTelemetryState {
   gpuPct: number;
   netDownBps: number;
   netUpBps: number;
+  volumePct: number;
+  brightnessPct: number;
+  wifiSsid: string;
+  wifiEnabled?: boolean;
+  bluetoothCount: number;
+  bluetoothEnabled?: boolean;
+  airplaneMode?: boolean;
+  hotspotEnabled?: boolean;
+  battery: {
+    hasBattery: boolean;
+    pct: number;
+    charging: boolean;
+  };
+  weather: {
+    tempC: number;
+    code: number;
+  } | null;
   media: MediaSessionState | null;
+}
+
+export interface ClipboardEntry {
+  id: string;
+  kind: 'text' | 'image' | 'files';
+  preview: string;
+  text?: string;
+  imageDataUrl?: string;
+  files?: string[];
+  pinned: boolean;
+  createdAt: number;
+  signature: string;
 }
 
 declare global {
@@ -57,8 +86,16 @@ declare global {
       saveSettings: (settings: Partial<IslandSettings>) => Promise<IslandSettings>;
       quit: () => void;
       sendMediaCommand?: (cmd: string) => void;
+      setSoftwareBrightness?: (pct: number) => void;
       onCursorMove?: (cb: (pos: { dx: number; dy: number }) => void) => () => void;
       onSystemState?: (cb: (state: SystemTelemetryState) => void) => () => void;
+      getClipboardHistory?: () => Promise<ClipboardEntry[]>;
+      copyClipboardItem?: (id: string) => Promise<boolean>;
+      togglePinClipboardItem?: (id: string) => Promise<ClipboardEntry[]>;
+      deleteClipboardItem?: (id: string) => Promise<ClipboardEntry[]>;
+      clearClipboardHistory?: () => Promise<ClipboardEntry[]>;
+      onClipboardCopied?: (cb: (entry: ClipboardEntry) => void) => () => void;
+      onClipboardUpdated?: (cb: (items: ClipboardEntry[]) => void) => () => void;
     };
   }
 }
