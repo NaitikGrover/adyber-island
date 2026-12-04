@@ -1,0 +1,23 @@
+{
+  "id": "midnight-glass",
+  "name": "Midnight Glass",
+  "author": "Adyber",
+  "version": "1.0.0",
+  "description": "Translucent smoked-glass island with crisp indigo accent.",
+  "tokens": {
+    "surfaceBg": "rgba(8, 10, 16, 0.92)",
+    "surfaceBorder": "rgba(148, 163, 184, 0.22)",
+    "surfaceShadow": "0 16px 40px rgba(2, 6, 23, 0.55)",
+    "surfaceGlow": "inset 0 1px 0 rgba(255, 255, 255, 0.14)",
+    "textPrimary": "#f8fafc",
+    "textSecondary": "rgba(226, 232, 240, 0.65)",
+    "accent": "#38bdf8",
+    "pillRadius": "9999px",
+    "expandedRadius": "26px",
+    "closedWidth": "210px",
+    "closedHeight": "38px",
+    "expandedWidth": "560px",
+    "expandedHeight": "268px",
+    "backdropBlur": "24px"
+  }
+}

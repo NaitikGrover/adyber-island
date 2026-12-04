@@ -1,0 +1,23 @@
+{
+  "id": "obsidian-black",
+  "name": "Obsidian Black",
+  "author": "Adyber",
+  "version": "1.0.0",
+  "description": "Signature pitch-black Dynamic Island pill with subtle specular edge.",
+  "tokens": {
+    "surfaceBg": "#000000",
+    "surfaceBorder": "rgba(255, 255, 255, 0.06)",
+    "surfaceShadow": "0 6px 16px rgba(0, 0, 0, 0.4)",
+    "surfaceGlow": "none",
+    "textPrimary": "#f5f7fa",
+    "textSecondary": "rgba(245, 247, 250, 0.58)",
+    "accent": "#4f8cff",
+    "pillRadius": "14px",
+    "expandedRadius": "14px",
+    "closedWidth": "210px",
+    "closedHeight": "34px",
+    "expandedWidth": "560px",
+    "expandedHeight": "268px",
+    "backdropBlur": "0px"
+  }
+}
