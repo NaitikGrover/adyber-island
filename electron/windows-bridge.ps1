@@ -520,9 +520,19 @@ $lastHotspot = $false
 
 while ($true) {
     $cmdLine = $null
+    $pendingVolumeCmd = $null
+    $pendingBrightCmd = $null
     while ([StdinHub]::Queue.TryDequeue([ref]$cmdLine)) {
-        Invoke-BridgeCommand $cmdLine
+        if ($cmdLine.StartsWith("volume:set:")) {
+            $pendingVolumeCmd = $cmdLine
+        } elseif ($cmdLine.StartsWith("brightness:set:")) {
+            $pendingBrightCmd = $cmdLine
+        } else {
+            Invoke-BridgeCommand $cmdLine
+        }
     }
+    if ($null -ne $pendingVolumeCmd) { Invoke-BridgeCommand $pendingVolumeCmd }
+    if ($null -ne $pendingBrightCmd) { Invoke-BridgeCommand $pendingBrightCmd }
 
     # Network speed
     $now = [DateTime]::UtcNow

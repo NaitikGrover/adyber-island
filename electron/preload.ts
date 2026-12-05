@@ -10,6 +10,35 @@ contextBridge.exposeInMainWorld('islandAPI', {
     ipcRenderer.invoke('island:save-settings', settings),
   quit: () => ipcRenderer.send('island:quit'),
   sendMediaCommand: (cmd: string) => ipcRenderer.send('island:media-command', cmd),
+  startScreenshot: () => ipcRenderer.send('island:start-screenshot'),
+  startQrScan: () => ipcRenderer.send('island:start-qr-scan'),
+  sendSnipComplete: (rect: { x: number; y: number; width: number; height: number }) =>
+    ipcRenderer.send('island:snip-complete', rect),
+  sendSnipCancel: () => ipcRenderer.send('island:snip-cancel'),
+  onScreenshotSaved: (cb: (payload: { filePath: string; dataUrl: string }) => void) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      payload: { filePath: string; dataUrl: string }
+    ) => cb(payload);
+    ipcRenderer.on('island:screenshot-saved', handler);
+    return () => ipcRenderer.removeListener('island:screenshot-saved', handler);
+  },
+  openCaptureFolder: (filePath: string) =>
+    ipcRenderer.send('island:open-capture-folder', filePath),
+  openImageEditor: (payload: { filePath: string; dataUrl: string }) =>
+    ipcRenderer.send('island:open-image-editor', payload),
+  getEditorImage: () => ipcRenderer.invoke('island:get-editor-image'),
+  onEditorLoad: (cb: (payload: { filePath: string; dataUrl: string }) => void) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      payload: { filePath: string; dataUrl: string }
+    ) => cb(payload);
+    ipcRenderer.on('island:editor-load', handler);
+    return () => ipcRenderer.removeListener('island:editor-load', handler);
+  },
+  editorCopyImage: (dataUrl: string) => ipcRenderer.invoke('island:editor-copy-image', dataUrl),
+  editorSaveImage: (dataUrl: string, filePath: string) =>
+    ipcRenderer.invoke('island:editor-save-image', dataUrl, filePath),
   setSoftwareBrightness: (pct: number) =>
     ipcRenderer.send('island:set-software-brightness', pct),
   onCursorMove: (cb: (pos: { dx: number; dy: number }) => void) => {

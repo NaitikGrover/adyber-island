@@ -86,6 +86,19 @@ declare global {
       saveSettings: (settings: Partial<IslandSettings>) => Promise<IslandSettings>;
       quit: () => void;
       sendMediaCommand?: (cmd: string) => void;
+      startScreenshot?: () => void;
+      startQrScan?: () => void;
+      onScreenshotSaved?: (
+        cb: (payload: { filePath: string; dataUrl: string }) => void
+      ) => () => void;
+      openCaptureFolder?: (filePath: string) => void;
+      openImageEditor?: (payload: { filePath: string; dataUrl: string }) => void;
+      getEditorImage?: () => Promise<{ filePath: string; dataUrl: string } | null>;
+      onEditorLoad?: (
+        cb: (payload: { filePath: string; dataUrl: string }) => void
+      ) => () => void;
+      editorCopyImage?: (dataUrl: string) => Promise<boolean>;
+      editorSaveImage?: (dataUrl: string, filePath: string) => Promise<boolean>;
       setSoftwareBrightness?: (pct: number) => void;
       onCursorMove?: (cb: (pos: { dx: number; dy: number }) => void) => () => void;
       onSystemState?: (cb: (state: SystemTelemetryState) => void) => () => void;

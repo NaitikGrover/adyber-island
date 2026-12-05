@@ -4,6 +4,7 @@ import midnightGlassTheme from '../themes/midnight-glass.json';
 import { AnimatedEyes, type EyeMood } from './components/AnimatedEyes';
 import { SquigglyMediaBar } from './components/SquigglyMediaBar';
 import { fetchLyrics, type LyricsResult } from './utils/lyrics';
+import CalendarTimerPanel, { formatStopwatchClock, formatTimerClock } from './CalendarTimerPanel';
 import type {
   ClipboardEntry,
   IslandSettings,
@@ -11,7 +12,7 @@ import type {
   SystemTelemetryState,
 } from './types';
 
-type OpenTab = 'home' | 'clipboard' | 'shelf' | 'media' | 'devices' | 'tools' | 'settings';
+type OpenTab = 'home' | 'clipboard' | 'calendar' | 'media' | 'devices' | 'tools' | 'settings';
 
 const BUNDLED_THEMES: IslandTheme[] = [
   obsidianBlackTheme as IslandTheme,
@@ -45,12 +46,14 @@ function HorizontalPillSlider({
   min = 0,
   icon,
   onChange,
+  onCommit,
 }: {
   label: string;
   value: number;
   min?: number;
   icon: React.ReactNode;
   onChange: (val: number) => void;
+  onCommit?: (val: number) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [dragging, setDragging] = useState(false);
@@ -87,7 +90,10 @@ function HorizontalPillSlider({
           if (!dragging) return;
           onChange(calcPct(e.clientX));
         }}
-        onPointerUp={() => setDragging(false)}
+        onPointerUp={(e) => {
+          setDragging(false);
+          onCommit?.(calcPct(e.clientX));
+        }}
         onPointerCancel={() => setDragging(false)}
       >
         <div className="cc-hslider-fill" style={{ width: `${fillPct}%` }} />
@@ -98,11 +104,13 @@ function HorizontalPillSlider({
 }
 
 function formatTime(date: Date): string {
-  return date.toLocaleTimeString('en-US', {
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: true,
-  });
+  return date
+    .toLocaleTimeString('en-US', {
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    })
+    .replace(/\s*(AM|PM)$/i, '');
 }
 
 function formatCountdown(seconds: number): string {
@@ -139,11 +147,13 @@ function NavIcon({ id }: { id: OpenTab | 'pin' }) {
           <path d="M9 12h6M9 16h4" />
         </svg>
       );
-    case 'shelf':
+    case 'calendar':
       return (
         <svg {...common}>
-          <path d="M4 13V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v7" />
-          <path d="M4 13h4l2 3h4l2-3h4v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-5Z" />
+          <rect x="3" y="4" width="18" height="18" rx="2" />
+          <line x1="16" y1="2" x2="16" y2="6" />
+          <line x1="8" y1="2" x2="8" y2="6" />
+          <line x1="3" y1="10" x2="21" y2="10" />
         </svg>
       );
     case 'media':
@@ -250,6 +260,23 @@ export default function App() {
   const [clipboardQuery, setClipboardQuery] = useState('');
   const [copiedToast, setCopiedToast] = useState<ClipboardEntry | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const [screenshotToast, setScreenshotToast] = useState<{
+    filePath: string;
+    dataUrl: string;
+  } | null>(null);
+  const shotToastTimerRef = useRef<number | null>(null);
+
+  const [timerTotalSec, setTimerTotalSec] = useState(30 * 60);
+  const [timerRemainingSec, setTimerRemainingSec] = useState(30 * 60);
+  const [timerRunning, setTimerRunning] = useState(false);
+  const [timerDone, setTimerDone] = useState(false);
+
+  const [swElapsedMs, setSwElapsedMs] = useState(0);
+  const [swRunning, setSwRunning] = useState(false);
+  const swBaseRef = useRef(0);
+  const swStartRef = useRef(0);
+
+  const [showClockInTimer, setShowClockInTimer] = useState(false);
 
   const [lyrics, setLyrics] = useState<LyricsResult>({ synced: null, plain: null });
   const [lyricsLoading, setLyricsLoading] = useState(false);
@@ -292,10 +319,22 @@ export default function App() {
       }, 2800);
     });
 
+    const unsubShot = window.islandAPI?.onScreenshotSaved?.((payload) => {
+      setCopiedToast(null);
+      setIsOpen(false);
+      setScreenshotToast(payload);
+      if (shotToastTimerRef.current) window.clearTimeout(shotToastTimerRef.current);
+      shotToastTimerRef.current = window.setTimeout(() => {
+        setScreenshotToast(null);
+      }, 6500);
+    });
+
     return () => {
       unsubUpdate?.();
       unsubCopied?.();
+      unsubShot?.();
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (shotToastTimerRef.current) window.clearTimeout(shotToastTimerRef.current);
     };
   }, []);
 
@@ -313,6 +352,62 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!timerRunning) return;
+    const id = window.setInterval(() => {
+      setTimerRemainingSec((prev) => {
+        if (prev <= 1) {
+          setTimerRunning(false);
+          setTimerDone(true);
+          try {
+            const ctx = new AudioContext();
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.value = 880;
+            gain.gain.setValueAtTime(0.08, ctx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.55);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start();
+            osc.stop(ctx.currentTime + 0.55);
+          } catch {
+            // Ignore audio context errors
+          }
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [timerRunning]);
+
+  useEffect(() => {
+    if (!swRunning) return;
+    const id = window.setInterval(() => {
+      setSwElapsedMs(swBaseRef.current + (Date.now() - swStartRef.current));
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [swRunning]);
+
+  useEffect(() => {
+    if (!timerRunning || swRunning) {
+      setShowClockInTimer(false);
+      return;
+    }
+    let hideTimeout: number | null = null;
+    const cycleId = window.setInterval(() => {
+      setShowClockInTimer(true);
+      hideTimeout = window.setTimeout(() => {
+        setShowClockInTimer(false);
+      }, 3000);
+    }, 30000);
+    return () => {
+      window.clearInterval(cycleId);
+      if (hideTimeout) window.clearTimeout(hideTimeout);
+    };
+  }, [timerRunning, swRunning]);
+
+  useEffect(() => {
     if (isOpen) return;
     const el = closedBarRef.current;
     if (!el) return;
@@ -325,7 +420,18 @@ export default function App() {
     const observer = new ResizeObserver(updateWidth);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [isOpen, eyeMood, systemState.media?.isPlaying, copiedToast]);
+  }, [
+    isOpen,
+    eyeMood,
+    systemState.media?.isPlaying,
+    copiedToast,
+    screenshotToast,
+    timerRunning,
+    swRunning,
+    timerRemainingSec,
+    swElapsedMs,
+    showClockInTimer,
+  ]);
 
   useEffect(() => {
     async function init() {
@@ -363,7 +469,7 @@ export default function App() {
 
   const handleMouseEnter = () => {
     window.islandAPI?.setIgnoreMouseEvents(false);
-    if (settings.triggerMode === 'hover') {
+    if (settings.triggerMode === 'hover' && !copiedToast && !screenshotToast) {
       setIsOpen(true);
     }
   };
@@ -376,7 +482,7 @@ export default function App() {
   };
 
   const handleShellClick = () => {
-    if (settings.triggerMode === 'click' && !isOpen) {
+    if (settings.triggerMode === 'click' && !isOpen && !copiedToast && !screenshotToast) {
       setIsOpen(true);
     }
   };
@@ -384,7 +490,7 @@ export default function App() {
   const navItems: { id: OpenTab; label: string }[] = [
     { id: 'home', label: 'Home' },
     { id: 'clipboard', label: 'Clipboard' },
-    { id: 'shelf', label: 'Shelf' },
+    { id: 'calendar', label: 'Calendar' },
     { id: 'media', label: 'Media' },
     { id: 'devices', label: 'Devices' },
     { id: 'tools', label: 'Tools' },
@@ -460,7 +566,7 @@ export default function App() {
   return (
     <div className="overlay-stage">
       <div
-        className={`island-shell ${isOpen ? 'is-open' : copiedToast ? 'is-toast' : ''}`}
+        className={`island-shell ${isOpen ? 'is-open' : copiedToast || screenshotToast ? 'is-toast' : ''}`}
         style={isOpen ? undefined : { width: `${closedWidth}px` }}
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
@@ -475,7 +581,56 @@ export default function App() {
 
         {!isOpen ? (
           <div ref={closedBarRef} className="island-closed-bar">
-            {copiedToast ? (
+            {screenshotToast ? (
+              <div className="closed-copied-toast" role="status">
+                <span className="closed-copied-media" aria-hidden="true">
+                  <img src={screenshotToast.dataUrl} alt="" />
+                </span>
+                <div className="closed-copied-text">
+                  <div className="closed-copied-title-row">
+                    <span className="closed-copied-title">Image Saved</span>
+                    <span className="closed-copied-tick" aria-hidden="true">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M20 6 9 17l-5-5" />
+                      </svg>
+                    </span>
+                  </div>
+                  <span className="closed-copied-sub">Saved to Captures &amp; clipboard</span>
+                </div>
+                <div className="closed-shot-actions">
+                  <button
+                    type="button"
+                    className="closed-shot-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      window.islandAPI?.openCaptureFolder?.(screenshotToast.filePath);
+                      setScreenshotToast(null);
+                    }}
+                    title="Open Captures folder"
+                    aria-label="Open Captures folder"
+                  >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    className="closed-shot-btn primary"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      window.islandAPI?.openImageEditor?.(screenshotToast);
+                      setScreenshotToast(null);
+                    }}
+                    title="Edit screenshot"
+                    aria-label="Edit screenshot"
+                  >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            ) : copiedToast ? (
               <div className="closed-copied-toast" role="status">
                 <span className="closed-copied-media" aria-hidden="true">
                   {copiedToast.kind === 'image' && copiedToast.imageDataUrl ? (
@@ -506,7 +661,43 @@ export default function App() {
             ) : (
               <>
                 <AnimatedEyes mood={eyeMood} size={10} />
-                <span className="island-clock">{formatTime(now)}</span>
+                {(() => {
+                  const closedMode = swRunning
+                    ? 'stopwatch'
+                    : timerRunning
+                      ? showClockInTimer
+                        ? 'clock'
+                        : 'timer'
+                      : 'clock';
+                  return (
+                    <span className="island-clock-slot">
+                      <span key={closedMode} className="island-clock island-clock-slide">
+                        {closedMode === 'stopwatch' && (
+                          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                            <line x1="10" y1="2" x2="14" y2="2" />
+                            <line x1="12" y1="14" x2="15" y2="11" />
+                            <circle cx="12" cy="14" r="8" />
+                          </svg>
+                        )}
+                        {closedMode === 'timer' && (
+                          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                            <path d="M5 22h14" />
+                            <path d="M5 2h14" />
+                            <path d="M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22" />
+                            <path d="M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2" />
+                          </svg>
+                        )}
+                        <span>
+                          {closedMode === 'stopwatch'
+                            ? formatStopwatchClock(swElapsedMs, false)
+                            : closedMode === 'timer'
+                              ? formatTimerClock(timerRemainingSec)
+                              : formatTime(now)}
+                        </span>
+                      </span>
+                    </span>
+                  );
+                })()}
                 {media?.isPlaying && (
                   <span className="closed-music-badge" aria-label="Playing music">
                     {media.thumbnail && (
@@ -671,7 +862,7 @@ export default function App() {
                       <button
                         type="button"
                         className="home-circle-btn"
-                        onClick={() => window.islandAPI?.sendMediaCommand?.('open:qr-scanner')}
+                        onClick={() => window.islandAPI?.startQrScan?.()}
                         title="QR Scanner"
                       >
                         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -688,7 +879,7 @@ export default function App() {
                       <button
                         type="button"
                         className="home-circle-btn"
-                        onClick={() => window.islandAPI?.sendMediaCommand?.('open:screenshot')}
+                        onClick={() => window.islandAPI?.startScreenshot?.()}
                         title="Screenshot"
                       >
                         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -774,9 +965,9 @@ export default function App() {
                         onChange={(v) => {
                           if (systemState.brightnessPct >= 0) {
                             setLocalHwBrightness(v);
-                            holdBrightUntilRef.current = Date.now() + 1500;
+                            holdBrightUntilRef.current = Date.now() + 3000;
                             const nowMs = Date.now();
-                            if (nowMs - lastBrightSendRef.current >= 45) {
+                            if (nowMs - lastBrightSendRef.current >= 120) {
                               lastBrightSendRef.current = nowMs;
                               window.islandAPI?.sendMediaCommand?.(`brightness:set:${v}`);
                             }
@@ -785,81 +976,118 @@ export default function App() {
                             window.islandAPI?.setSoftwareBrightness?.(v);
                           }
                         }}
+                        onCommit={(v) => {
+                          if (systemState.brightnessPct >= 0) {
+                            setLocalHwBrightness(v);
+                            holdBrightUntilRef.current = Date.now() + 3000;
+                            lastBrightSendRef.current = Date.now();
+                            window.islandAPI?.sendMediaCommand?.(`brightness:set:${v}`);
+                          }
+                        }}
                       />
                     </div>
                   </div>
 
                   <div className="home-right-player">
-                    {media?.thumbnail && (
-                      <img className="home-right-bg-img" src={media.thumbnail} alt="" />
-                    )}
-                    <div className="home-right-scrim" />
-
-                    <div className="home-right-meta">
-                      <span className="home-right-title">
-                        {media?.title || 'No Media Playing'}
-                      </span>
-                      <span className="home-right-sub">
-                        {media?.artist || 'Play any song or media'}
-                      </span>
-                    </div>
-
-                    <div className="home-right-controls">
-                      <button
-                        type="button"
-                        className="ghost-icon-btn home-ctrl-skip"
-                        aria-label="Previous"
-                        onClick={() => window.islandAPI?.sendMediaCommand?.('media:prev')}
-                      >
-                        <svg width="21" height="21" viewBox="0 0 24 24" fill="currentColor">
-                          <path d="M6 6h2v12H6zm3.5 6 8.5 6V6z" />
-                        </svg>
-                      </button>
-                      <button
-                        type="button"
-                        className="player-play-btn home-ctrl-play"
-                        aria-label="Play or Pause"
-                        onClick={() => window.islandAPI?.sendMediaCommand?.('media:toggle')}
-                      >
-                        {media?.isPlaying ? (
-                          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
-                            <path d="M6 5h4v14H6zm8 0h4v14h-4z" />
-                          </svg>
-                        ) : (
-                          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
-                            <path d="M8 5v14l11-7z" />
-                          </svg>
+                    {media ? (
+                      <>
+                        {media.thumbnail && (
+                          <img className="home-right-bg-img" src={media.thumbnail} alt="" />
                         )}
-                      </button>
-                      <button
-                        type="button"
-                        className="ghost-icon-btn home-ctrl-skip"
-                        aria-label="Next"
-                        onClick={() => window.islandAPI?.sendMediaCommand?.('media:next')}
-                      >
-                        <svg width="21" height="21" viewBox="0 0 24 24" fill="currentColor">
-                          <path d="M16 6h2v12h-2zm-10 12 8.5-6L6 6z" />
-                        </svg>
-                      </button>
-                    </div>
+                        <div className="home-right-scrim" />
 
-                    <div className="home-right-timeline">
-                      <SquigglyMediaBar
-                        positionSec={mediaPosition}
-                        durationSec={mediaDuration}
-                        isPlaying={Boolean(media?.isPlaying)}
-                        disabled={!media || mediaDuration <= 0}
-                        onSeek={(sec) => {
-                          window.islandAPI?.sendMediaCommand?.(`media:seek:${sec}`);
-                        }}
-                      />
-                      <div className="home-right-times">
-                        <span className="media-time-label">{formatCountdown(mediaPosition)}</span>
-                        <span className="media-time-label end">
-                          {formatCountdown(mediaDuration)}
+                        <div className="home-right-meta">
+                          <span className="home-right-title">{media.title}</span>
+                          <span className="home-right-sub">{media.artist || media.sourceApp}</span>
+                        </div>
+
+                        <div className="home-right-controls">
+                          <button
+                            type="button"
+                            className="ghost-icon-btn home-ctrl-skip"
+                            aria-label="Previous"
+                            onClick={() => window.islandAPI?.sendMediaCommand?.('media:prev')}
+                          >
+                            <svg width="21" height="21" viewBox="0 0 24 24" fill="currentColor">
+                              <path d="M6 6h2v12H6zm3.5 6 8.5 6V6z" />
+                            </svg>
+                          </button>
+                          <button
+                            type="button"
+                            className="player-play-btn home-ctrl-play"
+                            aria-label="Play or Pause"
+                            onClick={() => window.islandAPI?.sendMediaCommand?.('media:toggle')}
+                          >
+                            {media.isPlaying ? (
+                              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+                                <path d="M6 5h4v14H6zm8 0h4v14h-4z" />
+                              </svg>
+                            ) : (
+                              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+                                <path d="M8 5v14l11-7z" />
+                              </svg>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            className="ghost-icon-btn home-ctrl-skip"
+                            aria-label="Next"
+                            onClick={() => window.islandAPI?.sendMediaCommand?.('media:next')}
+                          >
+                            <svg width="21" height="21" viewBox="0 0 24 24" fill="currentColor">
+                              <path d="M16 6h2v12h-2zm-10 12 8.5-6L6 6z" />
+                            </svg>
+                          </button>
+                        </div>
+
+                        <div className="home-right-timeline">
+                          <SquigglyMediaBar
+                            positionSec={mediaPosition}
+                            durationSec={mediaDuration}
+                            isPlaying={Boolean(media.isPlaying)}
+                            disabled={mediaDuration <= 0}
+                            onSeek={(sec) => {
+                              window.islandAPI?.sendMediaCommand?.(`media:seek:${sec}`);
+                            }}
+                          />
+                          <div className="home-right-times">
+                            <span className="media-time-label">{formatCountdown(mediaPosition)}</span>
+                            <span className="media-time-label end">
+                              {formatCountdown(mediaDuration)}
+                            </span>
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="home-right-empty">
+                        <div className="home-empty-logos" aria-hidden="true">
+                          <span className="home-empty-logo logo-ytm">
+                            <svg width="32" height="32" viewBox="0 0 24 24" fill="none">
+                              <circle cx="12" cy="12" r="12" fill="#FF0000" />
+                              <circle cx="12" cy="12" r="7.2" stroke="#FFFFFF" strokeWidth="1.35" />
+                              <polygon points="10.2,8.6 16,12 10.2,15.4" fill="#FFFFFF" />
+                            </svg>
+                          </span>
+                          <span className="home-empty-logo logo-spotify">
+                            <img
+                              src="https://storage.googleapis.com/pr-newsroom-wp/1/2023/05/Spotify_Primary_Logo_RGB_Green.png"
+                              alt=""
+                            />
+                          </span>
+                          <span className="home-empty-logo logo-apple">
+                            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                              <path d="M9 18V6l10-2v12" />
+                              <circle cx="6.5" cy="18" r="2.5" />
+                              <circle cx="16.5" cy="16" r="2.5" />
+                            </svg>
+                          </span>
+                        </div>
+                        <span className="home-right-empty-title">No Media Playing</span>
+                        <span className="home-right-empty-sub">
+                          Open Spotify or your music app to play any song
                         </span>
                       </div>
-                    </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -981,16 +1209,49 @@ export default function App() {
                 </div>
               )}
 
-              {activeTab === 'shelf' && (
-                <div className="panel-grid">
-                  <div className="mini-card" style={{ gridColumn: 'span 2' }}>
-                    <span className="mini-card-label">File Shelf &amp; Drag-and-Drop</span>
-                    <span className="mini-card-value">Drop files here</span>
-                    <span className="mini-card-sub">
-                      Stage temporary files or drop directly to upload to connected plugins (e.g., Google Drive).
-                    </span>
-                  </div>
-                </div>
+              {activeTab === 'calendar' && (
+                <CalendarTimerPanel
+                  timerRemainingSec={timerRemainingSec}
+                  timerRunning={timerRunning}
+                  timerDone={timerDone}
+                  onSelectTimerPreset={(sec) => {
+                    setTimerRunning(false);
+                    setTimerDone(false);
+                    setTimerTotalSec(sec);
+                    setTimerRemainingSec(sec);
+                  }}
+                  onToggleTimer={() => {
+                    if (timerDone || timerRemainingSec <= 0) {
+                      setTimerDone(false);
+                      setTimerRemainingSec(timerTotalSec);
+                      setTimerRunning(true);
+                    } else {
+                      setTimerRunning((prev) => !prev);
+                    }
+                  }}
+                  onResetTimer={() => {
+                    setTimerRunning(false);
+                    setTimerDone(false);
+                    setTimerRemainingSec(timerTotalSec);
+                  }}
+                  swElapsedMs={swElapsedMs}
+                  swRunning={swRunning}
+                  onToggleStopwatch={() => {
+                    if (swRunning) {
+                      swBaseRef.current += Date.now() - swStartRef.current;
+                      setSwElapsedMs(swBaseRef.current);
+                      setSwRunning(false);
+                    } else {
+                      swStartRef.current = Date.now();
+                      setSwRunning(true);
+                    }
+                  }}
+                  onResetStopwatch={() => {
+                    setSwRunning(false);
+                    swBaseRef.current = 0;
+                    setSwElapsedMs(0);
+                  }}
+                />
               )}
 
               {activeTab === 'media' && (
