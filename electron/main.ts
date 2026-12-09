@@ -1,5 +1,5 @@
-import { app, BrowserWindow, clipboard, ClipboardItem, desktopCapturer, ipcMain, nativeImage, screen, shell } from 'electron';
-import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
+import { app, BrowserWindow, clipboard, ClipboardItem, desktopCapturer, dialog, globalShortcut, ipcMain, Menu, nativeImage, screen, shell, Tray } from 'electron';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -33,10 +33,52 @@ export interface IslandTheme {
 export interface IslandSettings {
   activeThemeId: string;
   triggerMode: 'hover' | 'click';
+  character: 'eyes' | 'legs' | 'cat' | 'robot' | 'ghost' | 'spark' | 'none';
+  characterSize: 'small' | 'usual' | 'large';
+  eyesFollowCursor?: boolean;
+  musicBuddy: 'bars' | 'bounce' | 'pulse';
+  language: string;
+  startWithWindows: boolean;
+  hideInFullscreen: boolean;
+  showInCapture: boolean;
+  autoHide: boolean;
+  stayOnDesktop: boolean;
+  chosenAppsMode: 'hide' | 'keep';
+  chosenApps: string;
+  islandShape: 'notch' | 'pill';
+  themeMode: 'dark' | 'light' | 'system' | 'glass';
+  islandColor: string;
+  accentColor: string;
+  islandSize: 'compact' | 'default' | 'large';
+  openIslandSize: 'compact' | 'default' | 'large';
+  foldedTransparency: number;
+  openTransparency: number;
+  timeFormat: 'auto' | '24h' | '12h';
+  openDelayMs: number;
+  closeDelayMs: number;
+  hotkeys: {
+    toggleIsland: string;
+    openClipboard: string;
+    screenshot: string;
+    qrScan: string;
+    mediaToggle: string;
+    screenRecord?: string;
+    openCommand?: string;
+    quickNote?: string;
+    colorPicker?: string;
+    ocrSnip?: string;
+  };
+  importWinClipboard: boolean;
+  maxClipboardItems: number;
+  closedPillItems?: { id: 'avatar' | 'clock' | 'music' | 'weather'; enabled: boolean; slot: 'left' | 'mid' | 'right' }[];
+  extendedMenuOrder?: ('home' | 'clipboard' | 'shelf' | 'command' | 'calendar' | 'media' | 'notepad' | 'tools')[];
+  hiddenTabs?: ('home' | 'clipboard' | 'shelf' | 'command' | 'calendar' | 'media' | 'notepad' | 'tools')[];
+  showClipboard?: boolean;
+  onboardingCompleted?: boolean;
 }
 
-const OVERLAY_WIDTH = 640;
-const OVERLAY_HEIGHT = 380;
+const OVERLAY_WIDTH = 760;
+const OVERLAY_HEIGHT = 440;
 
 export interface ClipboardEntry {
   id: string;
@@ -398,24 +440,96 @@ function startClipboardWatcher(): void {
 let mainWindow: BrowserWindow | null = null;
 let dimmerWindow: BrowserWindow | null = null;
 let snipWindow: BrowserWindow | null = null;
-let snipMode: 'screenshot' | 'qr' = 'screenshot';
+let snipMode: 'screenshot' | 'qr' | 'ocr' | 'color' | 'record-region' = 'screenshot';
 let editorWindow: BrowserWindow | null = null;
+let settingsWindow: BrowserWindow | null = null;
+let onboardingWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
 let pendingEditorImage: { filePath: string; dataUrl: string } | null = null;
 let suppressNextCopiedToast = false;
 let capturedScreenImage: Electron.NativeImage | null = null;
 let capturedScreenScale = 1;
 let softwareBrightnessPct = 100;
 let bridgeProcess: ChildProcessWithoutNullStreams | null = null;
+let bridgeReqSeq = 0;
+const pendingIconRequests = new Map<string, (dataUrl: string | null) => void>();
+const pendingAppsRequests = new Map<
+  string,
+  (res: { apps: { name: string; appId: string }[]; appPaths: { name: string; path: string }[] }) => void
+>();
+
+const requestBridgeIcon = (parsingName: string): Promise<string | null> => {
+  if (!bridgeProcess?.stdin?.writable) return Promise.resolve(null);
+  const reqId = `i${++bridgeReqSeq}`;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingIconRequests.delete(reqId);
+      resolve(null);
+    }, 2500);
+    pendingIconRequests.set(reqId, (dataUrl) => {
+      clearTimeout(timer);
+      resolve(dataUrl);
+    });
+    try {
+      bridgeProcess!.stdin!.write(`icon:${reqId}|${parsingName}\n`);
+    } catch {
+      clearTimeout(timer);
+      pendingIconRequests.delete(reqId);
+      resolve(null);
+    }
+  });
+};
+
+const requestBridgeApps = (): Promise<{
+  apps: { name: string; appId: string }[];
+  appPaths: { name: string; path: string }[];
+}> => {
+  if (!bridgeProcess?.stdin?.writable) return Promise.resolve({ apps: [], appPaths: [] });
+  const reqId = `a${++bridgeReqSeq}`;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingAppsRequests.delete(reqId);
+      resolve({ apps: [], appPaths: [] });
+    }, 4500);
+    pendingAppsRequests.set(reqId, (res) => {
+      clearTimeout(timer);
+      resolve(res);
+    });
+    try {
+      bridgeProcess!.stdin!.write(`apps:${reqId}\n`);
+    } catch {
+      clearTimeout(timer);
+      pendingAppsRequests.delete(reqId);
+      resolve({ apps: [], appPaths: [] });
+    }
+  });
+};
 
 function createAppIcon(): Electron.NativeImage {
+  const iconCandidates = [
+    path.join(__dirname, '..', 'build', 'icon.png'),
+    path.join(process.resourcesPath || '', 'icon.png'),
+  ];
+  for (const p of iconCandidates) {
+    if (p && fs.existsSync(p)) {
+      const loaded = nativeImage.createFromPath(p);
+      if (!loaded.isEmpty()) return loaded;
+    }
+  }
+
   const size = 64;
   const raw = Buffer.alloc((size * 4 + 1) * size);
+  const inCapsule = (x: number, y: number, cx: number, cy: number, halfW: number, halfH: number) => {
+    const r = halfW;
+    const dy = Math.max(0, Math.abs(y - cy) - (halfH - r));
+    const dx = Math.abs(x - cx);
+    return dx * dx + dy * dy <= r * r;
+  };
   for (let y = 0; y < size; y++) {
     const rowStart = y * (size * 4 + 1);
     raw[rowStart] = 0;
     for (let x = 0; x < size; x++) {
       const idx = rowStart + 1 + x * 4;
-      // Rounded square background (#111116) with pill & white eyes
       const dx = Math.max(0, Math.abs(x - 31.5) - 21.5);
       const dy = Math.max(0, Math.abs(y - 31.5) - 21.5);
       const inIcon = dx * dx + dy * dy <= 100;
@@ -426,17 +540,17 @@ function createAppIcon(): Electron.NativeImage {
         raw[idx + 3] = 0;
         continue;
       }
-      const inLeftEye = ((x - 23) / 4.5) ** 2 + ((y - 32) / 6.5) ** 2 <= 1;
-      const inRightEye = ((x - 41) / 4.5) ** 2 + ((y - 32) / 6.5) ** 2 <= 1;
+      const inLeftEye = inCapsule(x, y, 25.25, 31.5, 3.75, 6.75);
+      const inRightEye = inCapsule(x, y, 37.75, 31.5, 3.75, 6.75);
       if (inLeftEye || inRightEye) {
-        raw[idx] = 255;
-        raw[idx + 1] = 255;
-        raw[idx + 2] = 255;
+        raw[idx] = 248;
+        raw[idx + 1] = 248;
+        raw[idx + 2] = 250;
         raw[idx + 3] = 255;
       } else {
-        raw[idx] = 17;
-        raw[idx + 1] = 17;
-        raw[idx + 2] = 22;
+        raw[idx] = 14;
+        raw[idx + 1] = 14;
+        raw[idx + 2] = 19;
         raw[idx + 3] = 255;
       }
     }
@@ -541,7 +655,9 @@ function readCpuUsage(): () => number {
 }
 
 function startWindowsBridge(): void {
-  const scriptPath = path.resolve(__dirname, '..', 'electron', 'windows-bridge.ps1');
+  const packagedBridge = path.join(process.resourcesPath, 'windows-bridge.ps1');
+  const devBridge = path.resolve(__dirname, '..', 'electron', 'windows-bridge.ps1');
+  const scriptPath = app.isPackaged && fs.existsSync(packagedBridge) ? packagedBridge : devBridge;
   if (!fs.existsSync(scriptPath)) return;
 
   const getCpuPct = readCpuUsage();
@@ -557,6 +673,8 @@ function startWindowsBridge(): void {
     bluetoothEnabled: boolean;
     airplaneMode: boolean;
     hotspotEnabled: boolean;
+    activeProcess: string;
+    isFullscreen: boolean;
     battery: { hasBattery: boolean; pct: number; charging: boolean };
     media: unknown;
   } = {
@@ -571,6 +689,8 @@ function startWindowsBridge(): void {
     bluetoothEnabled: false,
     airplaneMode: false,
     hotspotEnabled: false,
+    activeProcess: '',
+    isFullscreen: false,
     battery: { hasBattery: false, pct: 100, charging: true },
     media: null,
   };
@@ -578,12 +698,29 @@ function startWindowsBridge(): void {
   let latestWeather: { tempC: number; code: number } | null = null;
   const refreshWeather = async () => {
     try {
-      const geoRes = await fetch('https://ipapi.co/json/');
-      if (!geoRes.ok) return;
-      const geo = (await geoRes.json()) as { latitude?: number; longitude?: number };
-      if (typeof geo.latitude !== 'number' || typeof geo.longitude !== 'number') return;
+      let lat: number | undefined;
+      let lon: number | undefined;
+      try {
+        const geoRes = await fetch('https://ipapi.co/json/');
+        if (geoRes.ok) {
+          const geo = (await geoRes.json()) as { latitude?: number; longitude?: number };
+          lat = geo.latitude;
+          lon = geo.longitude;
+        }
+      } catch {
+        // fallback below
+      }
+      if (typeof lat !== 'number' || typeof lon !== 'number') {
+        const fallbackRes = await fetch('http://ip-api.com/json/?fields=lat,lon');
+        if (fallbackRes.ok) {
+          const fb = (await fallbackRes.json()) as { lat?: number; lon?: number };
+          lat = fb.lat;
+          lon = fb.lon;
+        }
+      }
+      if (typeof lat !== 'number' || typeof lon !== 'number') return;
       const wRes = await fetch(
-        `https://api.open-meteo.com/v1/forecast?latitude=${geo.latitude}&longitude=${geo.longitude}&current_weather=true`
+        `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current_weather=true`
       );
       if (!wRes.ok) return;
       const wJson = (await wRes.json()) as {
@@ -600,6 +737,9 @@ function startWindowsBridge(): void {
     }
   };
   void refreshWeather();
+  setTimeout(() => {
+    if (!latestWeather) void refreshWeather();
+  }, 15000);
   const weatherTimer = setInterval(() => void refreshWeather(), 15 * 60 * 1000);
 
   bridgeProcess = spawn(
@@ -617,7 +757,61 @@ function startWindowsBridge(): void {
       buffer = buffer.slice(idx + 1);
       if (line) {
         try {
-          latestBridgeData = JSON.parse(line);
+          const parsed = JSON.parse(line);
+          if (parsed && typeof parsed.iconReqId === 'string') {
+            const cb = pendingIconRequests.get(parsed.iconReqId);
+            if (cb) {
+              pendingIconRequests.delete(parsed.iconReqId);
+              cb(parsed.dataUrl ? String(parsed.dataUrl) : null);
+            }
+          } else if (parsed && typeof parsed.appsReqId === 'string') {
+            const cb = pendingAppsRequests.get(parsed.appsReqId);
+            if (cb) {
+              pendingAppsRequests.delete(parsed.appsReqId);
+              const rawList = Array.isArray(parsed.apps) ? parsed.apps : [];
+              const rawPaths = Array.isArray(parsed.appPaths) ? parsed.appPaths : [];
+              cb({
+                apps: rawList
+                  .filter((x: unknown) => x && typeof x === 'object' && 'name' in x && 'appId' in x)
+                  .map((x: { name: unknown; appId: unknown }) => ({
+                    name: String(x.name || '').trim(),
+                    appId: String(x.appId || '').trim(),
+                  }))
+                  .filter((x: { name: string; appId: string }) => x.name && x.appId),
+                appPaths: rawPaths
+                  .filter((x: unknown) => x && typeof x === 'object' && 'name' in x && 'path' in x)
+                  .map((x: { name: unknown; path: unknown }) => ({
+                    name: String(x.name || '').trim(),
+                    path: String(x.path || '').trim(),
+                  }))
+                  .filter((x: { name: string; path: string }) => x.name && x.path),
+              });
+            }
+          } else if (parsed && parsed.hotkey === 'command') {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.setOpacity(1);
+              mainWindow.setIgnoreMouseEvents(false);
+              mainWindow.setFocusable(true);
+              mainWindow.show();
+              mainWindow.setAlwaysOnTop(true, 'screen-saver', 1);
+              mainWindow.moveTop();
+              app.focus({ steal: true });
+              mainWindow.focus();
+              mainWindow.webContents.focus();
+              mainWindow.webContents.send('island:open-tab', 'command');
+              setTimeout(() => {
+                if (mainWindow && !mainWindow.isDestroyed()) {
+                  if (!mainWindow.isFocused()) {
+                    app.focus({ steal: true });
+                    mainWindow.focus();
+                  }
+                  mainWindow.webContents.focus();
+                }
+              }, 60);
+            }
+          } else {
+            latestBridgeData = parsed;
+          }
         } catch {
           // Ignore partial/malformed lines
         }
@@ -646,6 +840,8 @@ function startWindowsBridge(): void {
       bluetoothEnabled: Boolean(latestBridgeData.bluetoothEnabled),
       airplaneMode: Boolean(latestBridgeData.airplaneMode),
       hotspotEnabled: Boolean(latestBridgeData.hotspotEnabled),
+      activeProcess: latestBridgeData.activeProcess ?? '',
+      isFullscreen: Boolean(latestBridgeData.isFullscreen),
       battery: latestBridgeData.battery ?? { hasBattery: false, pct: 100, charging: true },
       weather: latestWeather,
       media: latestBridgeData.media ?? null,
@@ -665,7 +861,10 @@ if (!gotTheLock) {
 }
 
 function getThemesDir(): string {
-  // In dev, load from workspace `themes/`; in packaged builds, also check userData/themes
+  const packagedThemes = path.join(process.resourcesPath, 'themes');
+  if (app.isPackaged && fs.existsSync(packagedThemes)) {
+    return packagedThemes;
+  }
   const workspaceThemes = path.resolve(__dirname, '..', 'themes');
   if (fs.existsSync(workspaceThemes)) {
     return workspaceThemes;
@@ -685,10 +884,62 @@ function readSettings(): IslandSettings {
   const defaults: IslandSettings = {
     activeThemeId: 'obsidian-black',
     triggerMode: 'hover',
+    character: 'eyes',
+    characterSize: 'usual',
+    eyesFollowCursor: true,
+    musicBuddy: 'bars',
+    language: 'en',
+    startWithWindows: false,
+    hideInFullscreen: true,
+    showInCapture: false,
+    autoHide: false,
+    stayOnDesktop: true,
+    chosenAppsMode: 'hide',
+    chosenApps: '',
+    islandShape: 'notch',
+    themeMode: 'dark',
+    islandColor: '',
+    accentColor: '#ffffff',
+    islandSize: 'default',
+    openIslandSize: 'default',
+    foldedTransparency: 0,
+    openTransparency: 0,
+    timeFormat: 'auto',
+    openDelayMs: 150,
+    closeDelayMs: 350,
+    hotkeys: {
+      toggleIsland: 'Alt+Space',
+      openClipboard: 'CommandOrControl+Shift+V',
+      screenshot: 'CommandOrControl+Shift+S',
+      qrScan: 'CommandOrControl+Shift+Q',
+      mediaToggle: 'Alt+P',
+      screenRecord: 'CommandOrControl+Shift+R',
+      openCommand: 'CommandOrControl+Shift+Space',
+      quickNote: 'CommandOrControl+Shift+N',
+      colorPicker: 'CommandOrControl+Shift+C',
+      ocrSnip: 'CommandOrControl+Shift+T',
+    },
+    importWinClipboard: true,
+    maxClipboardItems: 50,
+    closedPillItems: [
+      { id: 'avatar', enabled: true, slot: 'left' },
+      { id: 'clock', enabled: true, slot: 'mid' },
+      { id: 'music', enabled: true, slot: 'right' },
+      { id: 'weather', enabled: false, slot: 'right' },
+    ],
+    extendedMenuOrder: ['home', 'clipboard', 'shelf', 'command', 'calendar', 'media', 'notepad', 'tools'],
+    hiddenTabs: [],
+    showClipboard: true,
+    onboardingCompleted: false,
   };
   try {
     const raw = fs.readFileSync(getSettingsPath(), 'utf-8');
-    return { ...defaults, ...JSON.parse(raw) };
+    const parsed = JSON.parse(raw) as Partial<IslandSettings>;
+    return {
+      ...defaults,
+      ...parsed,
+      hotkeys: { ...defaults.hotkeys, ...(parsed.hotkeys ?? {}) },
+    };
   } catch {
     return defaults;
   }
@@ -705,6 +956,7 @@ function writeSettings(next: IslandSettings): IslandSettings {
 
 function loadAllThemes(): IslandTheme[] {
   const dirs = [
+    path.join(process.resourcesPath, 'themes'),
     path.resolve(__dirname, '..', 'themes'),
     path.join(app.getPath('userData'), 'themes'),
   ];
@@ -759,7 +1011,8 @@ function createOverlayWindow(): void {
   mainWindow.setAlwaysOnTop(true, 'screen-saver', 1);
   mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   mainWindow.setIgnoreMouseEvents(true, { forward: true });
-  mainWindow.setContentProtection(true);
+  const initSettings = readSettings();
+  mainWindow.setContentProtection(!initSettings.showInCapture);
 
   const enforceTopMost = () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -789,6 +1042,7 @@ function createOverlayWindow(): void {
   // Broadcast global cursor position at 60fps when cursor moves
   let lastX = -1;
   let lastY = -1;
+  let inPillHotzone = false;
   const cursorTimer = setInterval(() => {
     if (!mainWindow || mainWindow.isDestroyed()) {
       clearInterval(cursorTimer);
@@ -801,6 +1055,22 @@ function createOverlayWindow(): void {
     const bounds = mainWindow.getBounds();
     const centerX = bounds.x + bounds.width / 2;
     const centerY = bounds.y + 17;
+    const overPill = isIslandOpen
+      ? Math.abs(cursor.x - centerX) <= 370 &&
+        cursor.y >= bounds.y &&
+        cursor.y <= bounds.y + 410
+      : Math.abs(cursor.x - centerX) <= 230 &&
+        cursor.y >= bounds.y &&
+        cursor.y <= bounds.y + 56;
+    if (overPill && !inPillHotzone) {
+      inPillHotzone = true;
+      mainWindow.setIgnoreMouseEvents(false);
+    } else if (!overPill && inPillHotzone) {
+      inPillHotzone = false;
+      if (rendererIgnoreMouse) {
+        mainWindow.setIgnoreMouseEvents(true, { forward: true });
+      }
+    }
     mainWindow.webContents.send('island:cursor-move', {
       dx: cursor.x - centerX,
       dy: cursor.y - centerY,
@@ -808,20 +1078,241 @@ function createOverlayWindow(): void {
   }, 16);
 }
 
+let rendererIgnoreMouse = true;
+let isIslandOpen = false;
+
 app.whenReady().then(() => {
   // Ensure userData themes directory exists for future 1-click theme installs
   getThemesDir();
 
   ipcMain.on('island:set-ignore-mouse', (_event, ignore: boolean) => {
+    rendererIgnoreMouse = Boolean(ignore);
     if (!mainWindow || mainWindow.isDestroyed()) return;
     mainWindow.setIgnoreMouseEvents(ignore, { forward: true });
   });
 
+  ipcMain.on('island:set-open-state', (_event, open: boolean) => {
+    isIslandOpen = Boolean(open);
+  });
+
   ipcMain.handle('island:get-themes', () => loadAllThemes());
   ipcMain.handle('island:get-settings', () => readSettings());
+
+  const registerHotkeys = (s: IslandSettings) => {
+    try {
+      globalShortcut.unregisterAll();
+      const tryReg = (accel: string, fn: () => void) => {
+        if (!accel || !accel.trim()) return;
+        try {
+          globalShortcut.register(accel.trim(), fn);
+        } catch {
+          // Ignore invalid or conflicting accelerator
+        }
+      };
+      tryReg(s.hotkeys.toggleIsland, () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.setOpacity(1);
+          mainWindow.showInactive();
+          mainWindow.webContents.send('island:open-tab', 'toggle');
+        }
+      });
+      tryReg(s.hotkeys.openClipboard, () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.setOpacity(1);
+          mainWindow.showInactive();
+          mainWindow.setAlwaysOnTop(true, 'screen-saver', 1);
+          mainWindow.moveTop();
+          mainWindow.webContents.send('island:open-tab', 'clipboard');
+        }
+      });
+      tryReg(s.hotkeys.screenshot, () => {
+        void startScreenCaptureOverlay('screenshot');
+      });
+      tryReg(s.hotkeys.qrScan, () => {
+        void startScreenCaptureOverlay('qr');
+      });
+      tryReg(s.hotkeys.mediaToggle, () => {
+        if (bridgeProcess && !bridgeProcess.killed) {
+          bridgeProcess.stdin.write('media:toggle\n');
+        }
+      });
+      const focusIslandTab = (tab: string) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.setOpacity(1);
+          mainWindow.setIgnoreMouseEvents(false);
+          mainWindow.setFocusable(true);
+          mainWindow.show();
+          mainWindow.setAlwaysOnTop(true, 'screen-saver', 1);
+          mainWindow.moveTop();
+          app.focus({ steal: true });
+          mainWindow.focus();
+          mainWindow.webContents.focus();
+          mainWindow.webContents.send('island:open-tab', tab);
+        }
+      };
+      tryReg(s.hotkeys.screenRecord || '', () => {
+        focusIslandTab('recorder');
+      });
+      tryReg(s.hotkeys.openCommand || '', () => {
+        focusIslandTab('command');
+      });
+      tryReg(s.hotkeys.quickNote || '', () => {
+        focusIslandTab('notepad');
+      });
+      tryReg(s.hotkeys.colorPicker || '', () => {
+        void startScreenCaptureOverlay('color');
+      });
+      tryReg(s.hotkeys.ocrSnip || '', () => {
+        void startScreenCaptureOverlay('ocr');
+      });
+    } catch {
+      // Ignore shortcut errors
+    }
+  };
+
+  const applyMainSettings = (s: IslandSettings) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setContentProtection(!s.showInCapture);
+      mainWindow.webContents.send('island:settings-updated', s);
+    }
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.webContents.send('island:settings-updated', s);
+    }
+    if (onboardingWindow && !onboardingWindow.isDestroyed()) {
+      onboardingWindow.webContents.send('island:settings-updated', s);
+    }
+    try {
+      app.setLoginItemSettings({ openAtLogin: Boolean(s.startWithWindows) });
+    } catch {
+      // Ignore login item errors in dev
+    }
+    registerHotkeys(s);
+  };
+
+  applyMainSettings(readSettings());
+
   ipcMain.handle('island:save-settings', (_event, partial: Partial<IslandSettings>) => {
-    const updated = { ...readSettings(), ...partial };
-    return writeSettings(updated);
+    const cur = readSettings();
+    const updated: IslandSettings = {
+      ...cur,
+      ...partial,
+      hotkeys: partial.hotkeys ? { ...cur.hotkeys, ...partial.hotkeys } : cur.hotkeys,
+    };
+    const saved = writeSettings(updated);
+    applyMainSettings(saved);
+    return saved;
+  });
+
+  ipcMain.on('island:open-settings', () => {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.focus();
+      return;
+    }
+    settingsWindow = new BrowserWindow({
+      width: 840,
+      height: 620,
+      minWidth: 700,
+      minHeight: 500,
+      title: 'Adyber Island — Settings',
+      backgroundColor: '#0c0c10',
+      icon: createAppIcon(),
+      skipTaskbar: false,
+      autoHideMenuBar: true,
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.js'),
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    });
+    const devUrl =
+      process.env.VITE_DEV_SERVER_URL ||
+      (process.argv.includes('--dev') ? 'http://127.0.0.1:5173' : undefined);
+    if (devUrl) {
+      const sep = devUrl.includes('?') ? '&' : '?';
+      void settingsWindow.loadURL(`${devUrl}${sep}mode=settings`);
+    } else {
+      void settingsWindow.loadFile(path.resolve(__dirname, '..', 'dist', 'index.html'), {
+        query: { mode: 'settings' },
+      });
+    }
+    settingsWindow.on('closed', () => {
+      settingsWindow = null;
+    });
+  });
+
+  const openOnboardingWindow = () => {
+    if (onboardingWindow && !onboardingWindow.isDestroyed()) {
+      onboardingWindow.focus();
+      return;
+    }
+    onboardingWindow = new BrowserWindow({
+      width: 820,
+      height: 600,
+      frame: false,
+      resizable: false,
+      center: true,
+      title: 'Welcome to Adyber Island',
+      backgroundColor: '#0c0d12',
+      icon: createAppIcon(),
+      skipTaskbar: false,
+      autoHideMenuBar: true,
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.js'),
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    });
+    const devUrl =
+      process.env.VITE_DEV_SERVER_URL ||
+      (process.argv.includes('--dev') ? 'http://127.0.0.1:5173' : undefined);
+    if (devUrl) {
+      const sep = devUrl.includes('?') ? '&' : '?';
+      void onboardingWindow.loadURL(`${devUrl}${sep}mode=onboarding`);
+    } else {
+      void onboardingWindow.loadFile(path.resolve(__dirname, '..', 'dist', 'index.html'), {
+        query: { mode: 'onboarding' },
+      });
+    }
+    onboardingWindow.on('closed', () => {
+      onboardingWindow = null;
+    });
+  };
+
+  ipcMain.on('island:open-onboarding', () => {
+    openOnboardingWindow();
+  });
+
+  ipcMain.on('island:close-onboarding', () => {
+    if (onboardingWindow && !onboardingWindow.isDestroyed()) {
+      onboardingWindow.close();
+    }
+  });
+
+  if (!readSettings().onboardingCompleted) {
+    openOnboardingWindow();
+  }
+
+  ipcMain.handle('island:get-running-apps', async () => {
+    return new Promise<string[]>((resolve) => {
+      const p = spawn('powershell.exe', [
+        '-NoProfile',
+        '-Command',
+        'Get-Process | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -ExpandProperty ProcessName -Unique | Sort-Object',
+      ]);
+      let out = '';
+      p.stdout.on('data', (d: Buffer) => {
+        out += d.toString('utf8');
+      });
+      p.on('close', () => {
+        const list = out
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .map((s) => `${s.toLowerCase()}.exe`);
+        resolve(list);
+      });
+      p.on('error', () => resolve([]));
+    });
   });
 
   ipcMain.on('island:quit', () => {
@@ -855,7 +1346,9 @@ app.whenReady().then(() => {
     }
   };
 
-  const startScreenCaptureOverlay = async (mode: 'screenshot' | 'qr') => {
+  const startScreenCaptureOverlay = async (
+    mode: 'screenshot' | 'qr' | 'ocr' | 'color' | 'record-region'
+  ) => {
     if (snipWindow && !snipWindow.isDestroyed()) return;
     snipMode = mode;
     const primary = screen.getPrimaryDisplay();
@@ -910,6 +1403,91 @@ app.whenReady().then(() => {
 
     snipWindow.setAlwaysOnTop(true, 'screen-saver', 2);
     snipWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+
+    if (mode === 'color') {
+      const screenDataUrl = capturedScreenImage ? capturedScreenImage.toDataURL() : '';
+      const colorHtml = `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; user-select: none; }
+  html, body {
+    margin: 0; padding: 0; width: 100vw; height: 100vh; overflow: hidden;
+    cursor: crosshair; font-family: "Segoe UI", system-ui, sans-serif;
+  }
+  #bg { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #hud {
+    position: fixed; display: none; pointer-events: none;
+    background: rgba(14, 14, 18, 0.92); border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 9999px; padding: 5px 10px 5px 6px;
+    color: #fff; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums;
+    align-items: center; gap: 7px; box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+  }
+  #swatch { width: 14px; height: 14px; border-radius: 9999px; border: 1px solid rgba(255,255,255,0.4); }
+</style>
+</head>
+<body>
+  <canvas id="bg"></canvas>
+  <div id="hud"><span id="swatch"></span><span id="hex">#000000</span></div>
+  <script>
+    const canvas = document.getElementById('bg');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const hud = document.getElementById('hud');
+    const swatch = document.getElementById('swatch');
+    const hexEl = document.getElementById('hex');
+    let currentHex = '#000000';
+    let ready = false;
+
+    const img = new Image();
+    img.onload = () => {
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      ready = true;
+    };
+    img.src = ${JSON.stringify(screenDataUrl)};
+
+    function toHex(r, g, b) {
+      return '#' + [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('').toUpperCase();
+    }
+
+    window.addEventListener('mousemove', (e) => {
+      if (!ready) return;
+      const x = Math.max(0, Math.min(canvas.width - 1, Math.floor(e.clientX)));
+      const y = Math.max(0, Math.min(canvas.height - 1, Math.floor(e.clientY)));
+      const d = ctx.getImageData(x, y, 1, 1).data;
+      currentHex = toHex(d[0], d[1], d[2]);
+      swatch.style.background = currentHex;
+      hexEl.textContent = currentHex;
+      hud.style.display = 'flex';
+      hud.style.left = Math.min(window.innerWidth - 115, e.clientX + 16) + 'px';
+      hud.style.top = Math.min(window.innerHeight - 40, e.clientY + 16) + 'px';
+    });
+
+    window.addEventListener('mousedown', (e) => {
+      if (e.button === 0 && ready) {
+        window.islandAPI?.sendColorPicked?.(currentHex);
+      } else {
+        window.islandAPI?.sendSnipCancel?.();
+      }
+    });
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') window.islandAPI?.sendSnipCancel?.();
+    });
+    window.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      window.islandAPI?.sendSnipCancel?.();
+    });
+  </script>
+</body>
+</html>`;
+      snipWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(colorHtml));
+      snipWindow.on('closed', () => {
+        snipWindow = null;
+      });
+      return;
+    }
 
     const snipHtml = `<!DOCTYPE html>
 <html>
@@ -1033,12 +1611,142 @@ app.whenReady().then(() => {
     });
   };
 
+  const saveAndEmitScreenshot = async (targetImg: Electron.NativeImage) => {
+    const pngBuf = targetImg.toPNG();
+    if (pngBuf.length === 0) return;
+    let savedPath = '';
+    try {
+      const capturesDir = path.join(app.getPath('pictures'), 'Captures');
+      fs.mkdirSync(capturesDir, { recursive: true });
+      const now = new Date();
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+      savedPath = path.join(capturesDir, `Screenshot ${stamp}.png`);
+      fs.writeFileSync(savedPath, pngBuf);
+    } catch {
+      // Ignore save error and still copy to clipboard
+    }
+    suppressNextCopiedToast = true;
+    await clipboard.write([
+      new ClipboardItem({ 'image/png': new Blob([new Uint8Array(pngBuf)], { type: 'image/png' }) }),
+    ]);
+    const dataUrl = `data:image/png;base64,${pngBuf.toString('base64')}`;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('island:screenshot-saved', {
+        filePath: savedPath,
+        dataUrl,
+      });
+    }
+  };
+
+  const runWindowsOcr = (pngBuf: Buffer): Promise<string> => {
+    return new Promise((resolve) => {
+      const tmpFile = path.join(os.tmpdir(), `adyber-ocr-${Date.now()}.png`);
+      try {
+        fs.writeFileSync(tmpFile, pngBuf);
+      } catch {
+        resolve('');
+        return;
+      }
+      const psScript = `
+        $ErrorActionPreference = 'Stop'
+        Add-Type -AssemblyName System.Runtime.WindowsRuntime
+        [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime] | Out-Null
+        [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime] | Out-Null
+        [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType=WindowsRuntime] | Out-Null
+        [Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType=WindowsRuntime] | Out-Null
+        [Windows.Media.Ocr.OcrResult, Windows.Media.Ocr, ContentType=WindowsRuntime] | Out-Null
+        $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation\`1' })[0]
+        function Await-Op($op, $type) {
+          $t = $asTask.MakeGenericMethod($type).Invoke($null, @($op))
+          $t.Wait() | Out-Null
+          return $t.Result
+        }
+        $file = Await-Op ([Windows.Storage.StorageFile]::GetFileFromPathAsync('${tmpFile.replace(/'/g, "''")}')) ([Windows.Storage.StorageFile])
+        $stream = Await-Op ($file.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
+        $dec = Await-Op ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+        $bmp = Await-Op ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+        if ($null -eq $engine) { return }
+        $res = Await-Op ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+        if ($null -ne $res -and $null -ne $res.Lines) {
+          ($res.Lines | ForEach-Object { $_.Text }) -join [Environment]::NewLine
+        }
+      `;
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
+        { windowsHide: true, timeout: 10000, maxBuffer: 1024 * 1024 },
+        (_err, stdout) => {
+          try { fs.unlinkSync(tmpFile); } catch { /* ignore */ }
+          resolve((stdout || '').trim());
+        }
+      );
+    });
+  };
+
   ipcMain.on('island:start-screenshot', () => {
     void startScreenCaptureOverlay('screenshot');
   });
 
   ipcMain.on('island:start-qr-scan', () => {
     void startScreenCaptureOverlay('qr');
+  });
+
+  ipcMain.on('island:start-ocr-snip', () => {
+    void startScreenCaptureOverlay('ocr');
+  });
+
+  ipcMain.on('island:start-color-picker', () => {
+    void startScreenCaptureOverlay('color');
+  });
+
+  ipcMain.on('island:color-picked', (_event, hex: string) => {
+    capturedScreenImage = null;
+    closeSnipOverlay(true);
+    if (hex) {
+      suppressNextCopiedToast = true;
+      clipboard.writeText(hex);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('island:tool-toast', {
+          title: 'Color Copied',
+          subtitle: hex,
+          swatch: hex,
+        });
+      }
+    }
+  });
+
+  ipcMain.on('island:capture-fullscreen', async () => {
+    const primary = screen.getPrimaryDisplay();
+    const { width, height } = primary.bounds;
+    const scale = primary.scaleFactor || 1;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setOpacity(0);
+      mainWindow.hide();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    try {
+      const sources = await desktopCapturer.getSources({
+        types: ['screen'],
+        thumbnailSize: {
+          width: Math.max(1, Math.round(width * scale)),
+          height: Math.max(1, Math.round(height * scale)),
+        },
+      });
+      const source = sources.find((s) => s.display_id === String(primary.id)) || sources[0];
+      if (source && !source.thumbnail.isEmpty()) {
+        await saveAndEmitScreenshot(source.thumbnail);
+      }
+    } finally {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.setOpacity(1);
+        mainWindow.showInactive();
+        mainWindow.setAlwaysOnTop(true, 'screen-saver', 1);
+        mainWindow.moveTop();
+      }
+    }
   });
 
   ipcMain.on(
@@ -1082,38 +1790,224 @@ app.whenReady().then(() => {
         return;
       }
 
-      const pngBuf = cropped.toPNG();
-      if (pngBuf.length > 0) {
-        let savedPath = '';
-        try {
-          const capturesDir = path.join(app.getPath('pictures'), 'Captures');
-          fs.mkdirSync(capturesDir, { recursive: true });
-          const now = new Date();
-          const pad = (n: number) => String(n).padStart(2, '0');
-          const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
-          savedPath = path.join(capturesDir, `Screenshot ${stamp}.png`);
-          fs.writeFileSync(savedPath, pngBuf);
-        } catch {
-          // Ignore save error and still copy to clipboard
-        }
-        suppressNextCopiedToast = true;
-        await clipboard.write([
-          new ClipboardItem({ 'image/png': new Blob([new Uint8Array(pngBuf)], { type: 'image/png' }) }),
-        ]);
-        const dataUrl = `data:image/png;base64,${pngBuf.toString('base64')}`;
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('island:screenshot-saved', {
-            filePath: savedPath,
-            dataUrl,
+      if (snipMode === 'ocr') {
+        const pngBuf = cropped.toPNG();
+        const text = pngBuf.length > 0 ? await runWindowsOcr(pngBuf) : '';
+        if (text) {
+          suppressNextCopiedToast = true;
+          clipboard.writeText(text);
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('island:tool-toast', {
+              title: 'Screen Text Copied',
+              subtitle: text.replace(/\s+/g, ' ').slice(0, 64),
+            });
+          }
+        } else if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('island:tool-toast', {
+            title: 'No Text Found',
+            subtitle: 'Try selecting a clearer region',
           });
         }
+        return;
       }
+
+      if (snipMode === 'record-region') {
+        const primary = screen.getPrimaryDisplay();
+        const sources = await desktopCapturer.getSources({
+          types: ['screen'],
+          thumbnailSize: { width: 1, height: 1 },
+        });
+        const screenSrc =
+          sources.find((s) => s.display_id === String(primary.id)) ?? sources[0];
+        if (mainWindow && !mainWindow.isDestroyed() && screenSrc) {
+          mainWindow.webContents.send('island:record-region-selected', {
+            sourceId: screenSrc.id,
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            screenWidth: primary.bounds.width,
+            screenHeight: primary.bounds.height,
+            scale: primary.scaleFactor || 1,
+          });
+        }
+        return;
+      }
+
+      await saveAndEmitScreenshot(cropped);
     }
   );
 
   ipcMain.on('island:snip-cancel', () => {
+    const wasRecordRegion = snipMode === 'record-region';
     capturedScreenImage = null;
     closeSnipOverlay(true);
+    if (wasRecordRegion && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('island:record-region-cancelled');
+    }
+  });
+
+  ipcMain.on('island:start-record-region', () => {
+    void startScreenCaptureOverlay('record-region');
+  });
+
+  ipcMain.handle('island:get-record-sources', async () => {
+    try {
+      const sources = await desktopCapturer.getSources({
+        types: ['screen', 'window'],
+        thumbnailSize: { width: 320, height: 180 },
+      });
+      return sources
+        .filter((s) => {
+          if (s.id.startsWith('screen:')) return true;
+          const n = (s.name || '').trim();
+          return n.length > 0 && n !== 'Adyber Island';
+        })
+        .map((s) => ({
+          id: s.id,
+          name: s.name || 'Display',
+          kind: s.id.startsWith('screen:') ? ('screen' as const) : ('window' as const),
+          thumbnailDataUrl: s.thumbnail.isEmpty() ? '' : s.thumbnail.toDataURL(),
+        }));
+    } catch {
+      return [];
+    }
+  });
+
+  ipcMain.handle('island:save-recording', async (_event, buf: ArrayBuffer) => {
+    try {
+      const videosDir = app.getPath('videos');
+      const outDir = path.join(videosDir, 'Adyber Captures');
+      if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+      const now = new Date();
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}-${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+      const fileName = `Recording-${stamp}.webm`;
+      const filePath = path.join(outDir, fileName);
+      fs.writeFileSync(filePath, Buffer.from(buf));
+      return { filePath, fileName };
+    } catch {
+      return null;
+    }
+  });
+
+  ipcMain.handle('island:get-storage-stats', () => {
+    try {
+      const targetDrive = path.parse(app.getPath('home')).root || 'C:\\';
+      const st = fs.statfsSync(targetDrive);
+      const totalBytes = st.blocks * st.bsize;
+      const freeBytes = st.bavail * st.bsize;
+      const usedBytes = Math.max(0, totalBytes - freeBytes);
+      const totalGb = Math.round(totalBytes / (1024 * 1024 * 1024));
+      const usedGb = Math.round(usedBytes / (1024 * 1024 * 1024));
+      const usedPct = totalBytes > 0 ? Math.round((usedBytes / totalBytes) * 100) : 0;
+      return { drive: targetDrive.replace(/\\$/, ''), usedGb, totalGb, usedPct };
+    } catch {
+      return { drive: 'C:', usedGb: 0, totalGb: 0, usedPct: 0 };
+    }
+  });
+
+  ipcMain.handle('island:boost-pc', async () => {
+    const totalMem = os.totalmem();
+    const ramBeforePct = totalMem > 0 ? Math.round(((totalMem - os.freemem()) / totalMem) * 100) : 0;
+    let freedBytes = 0;
+    let filesDeleted = 0;
+
+    const cleanDirSafe = (dir: string, depth = 0) => {
+      if (depth > 3) return;
+      let entries: fs.Dirent[] = [];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        try {
+          if (entry.isDirectory()) {
+            cleanDirSafe(full, depth + 1);
+            try {
+              fs.rmdirSync(full);
+            } catch {
+              // skip non-empty or locked dirs
+            }
+          } else {
+            const st = fs.statSync(full);
+            fs.unlinkSync(full);
+            freedBytes += st.size;
+            filesDeleted += 1;
+          }
+        } catch {
+          // skip locked files in use by running apps
+        }
+      }
+    };
+
+    const localAppData = process.env.LOCALAPPDATA || '';
+    const tempDirs = Array.from(
+      new Set(
+        [
+          app.getPath('temp'),
+          os.tmpdir(),
+          path.join(process.env.WINDIR || 'C:\\Windows', 'Temp'),
+          localAppData ? path.join(localAppData, 'Temp') : '',
+          localAppData ? path.join(localAppData, 'CrashDumps') : '',
+          localAppData ? path.join(localAppData, 'Microsoft', 'Windows', 'WER') : '',
+        ].filter(Boolean)
+      )
+    );
+    for (const dir of tempDirs) {
+      cleanDirSafe(dir);
+    }
+
+    // Empty Recycle Bin, flush DNS & trim idle process working sets without closing any apps
+    let extraFreedBytes = 0;
+    await new Promise<void>((resolve) => {
+      const psScript = `
+        $ErrorActionPreference = 'SilentlyContinue'
+        $binBytes = 0
+        try {
+          $shell = New-Object -ComObject Shell.Application
+          $bin = $shell.NameSpace(10)
+          if ($null -ne $bin) {
+            foreach ($item in $bin.Items()) {
+              $binBytes += [long]$item.Size
+            }
+          }
+          Clear-RecycleBin -Force -ErrorAction SilentlyContinue | Out-Null
+        } catch {}
+        Write-Output "BINBYTES:$binBytes"
+        ipconfig /flushdns | Out-Null
+        Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class MemTrim {
+            [DllImport("psapi.dll")] public static extern bool EmptyWorkingSet(IntPtr hProcess);
+          }
+"@
+        Get-Process | ForEach-Object {
+          try {
+            if ($_.MainWindowHandle -eq [IntPtr]::Zero -and $_.ProcessName -notmatch '^(System|Idle|Registry|smss|csrss|wininit|services|lsass|dwm|explorer|electron|adyber)$') {
+              [MemTrim]::EmptyWorkingSet($_.Handle) | Out-Null
+            }
+          } catch {}
+        }
+      `;
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
+        { windowsHide: true, timeout: 8000 },
+        (_err, stdout) => {
+          const m = (stdout || '').match(/BINBYTES:(\d+)/);
+          if (m) extraFreedBytes = parseInt(m[1], 10) || 0;
+          resolve();
+        }
+      );
+    });
+
+    const ramAfterPct = totalMem > 0 ? Math.round(((totalMem - os.freemem()) / totalMem) * 100) : 0;
+    const freedMb = Math.round(((freedBytes + extraFreedBytes) / (1024 * 1024)) * 10) / 10;
+    return { freedMb, filesDeleted, ramBeforePct, ramAfterPct };
   });
 
   ipcMain.on('island:open-capture-folder', (_event, filePath: string) => {
@@ -1123,6 +2017,309 @@ app.whenReady().then(() => {
       const capturesDir = path.join(app.getPath('pictures'), 'Captures');
       fs.mkdirSync(capturesDir, { recursive: true });
       void shell.openPath(capturesDir);
+    }
+  });
+
+  let cachedApps: { name: string; target: string }[] | null = null;
+  const collectStartMenuApps = async (): Promise<{ name: string; target: string }[]> => {
+    if (cachedApps) return cachedApps;
+    const seen = new Map<string, { name: string; target: string }>();
+
+    // 1. Start Apps from Windows shell:AppsFolder (UWP, Store, PWAs, Start Menu)
+    const { apps: startApps, appPaths } = await requestBridgeApps();
+    for (const sa of startApps) {
+      if (/^(uninstall|help|readme|manual|license)/i.test(sa.name)) continue;
+      const key = sa.name.toLowerCase();
+      if (!seen.has(key)) {
+        seen.set(key, { name: sa.name, target: `appsFolder:${sa.appId}` });
+      }
+    }
+
+    // 1b. Windows Registry App Paths (e.g. Google Chrome if missing from Start Menu)
+    for (const ap of appPaths) {
+      const key = ap.name.toLowerCase();
+      if (!seen.has(key)) {
+        seen.set(key, { name: ap.name, target: ap.path });
+      }
+    }
+
+    // 2. Fallback Start Menu .lnk/.url scan for anything not in Get-StartApps
+    const roots = [
+      path.join(process.env.ProgramData || 'C:\\ProgramData', 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
+      path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
+    ];
+    const walk = (dir: string, depth: number) => {
+      if (depth > 4) return;
+      let entries: fs.Dirent[] = [];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full, depth + 1);
+        } else if (/\.(lnk|url)$/i.test(entry.name)) {
+          const base = entry.name.replace(/\.(lnk|url)$/i, '').trim();
+          if (!base || /^(uninstall|help|readme|manual|license)/i.test(base)) continue;
+          const key = base.toLowerCase();
+          if (!seen.has(key)) {
+            seen.set(key, { name: base, target: full });
+          }
+        }
+      }
+    };
+    for (const root of roots) walk(root, 0);
+
+    // 3. Built-in Windows tools fallback if not already present
+    const builtins: [string, string][] = [
+      ['Calculator', 'calc.exe'],
+      ['Notepad', 'notepad.exe'],
+      ['Paint', 'mspaint.exe'],
+      ['Task Manager', 'taskmgr.exe'],
+      ['Command Prompt', 'cmd.exe'],
+      ['PowerShell', 'powershell.exe'],
+      ['File Explorer', 'explorer.exe'],
+      ['Control Panel', 'control.exe'],
+      ['Windows Settings', 'ms-settings:'],
+      ['Snipping Tool', 'ms-screenclip:'],
+    ];
+    for (const [name, target] of builtins) {
+      if (!seen.has(name.toLowerCase())) {
+        seen.set(name.toLowerCase(), { name, target });
+      }
+    }
+
+    const list = Array.from(seen.values()).sort((a, b) => a.name.localeCompare(b.name));
+    if (startApps.length > 0) {
+      cachedApps = list;
+    }
+    return list;
+  };
+
+  ipcMain.handle('island:get-installed-apps', () => collectStartMenuApps());
+
+  const expandWinEnv = (p: string) =>
+    p.replace(/%([^%]+)%/g, (_m, k) => process.env[k] || _m);
+
+  const appIconCache = new Map<string, string | null>();
+  ipcMain.handle('island:get-app-icon', async (_event, target: string) => {
+    const raw = (target || '').trim();
+    if (!raw) return null;
+    if (appIconCache.has(raw)) return appIconCache.get(raw) ?? null;
+
+    if (raw.startsWith('appsFolder:')) {
+      const appId = raw.slice('appsFolder:'.length);
+      const dataUrl = await requestBridgeIcon(`shell:AppsFolder\\${appId}`);
+      if (dataUrl) {
+        appIconCache.set(raw, dataUrl);
+        return dataUrl;
+      }
+      appIconCache.set(raw, null);
+      return null;
+    }
+
+    let resolved = expandWinEnv(raw);
+    if (/^[a-z0-9_.-]+\.exe$/i.test(resolved) && !fs.existsSync(resolved)) {
+      const winDir = process.env.WINDIR || 'C:\\Windows';
+      const inWin = path.join(winDir, resolved);
+      const inSys = path.join(winDir, 'System32', resolved);
+      if (fs.existsSync(inWin)) resolved = inWin;
+      else if (fs.existsSync(inSys)) resolved = inSys;
+    }
+
+    try {
+      if (!/^(https?:|ms-settings:|ms-screenclip:)/i.test(resolved)) {
+        const bridgeIcon = await requestBridgeIcon(resolved);
+        if (bridgeIcon) {
+          appIconCache.set(raw, bridgeIcon);
+          return bridgeIcon;
+        }
+        if (/\.lnk$/i.test(resolved)) {
+          try {
+            const link = shell.readShortcutLink(resolved);
+            const candidates = [link.target, link.icon]
+              .filter((p): p is string => Boolean(p))
+              .map((p) => expandWinEnv(p))
+              .filter((p) => /\.(exe|ico)$/i.test(p) && fs.existsSync(p));
+            for (const candidate of candidates) {
+              const linkImg = await app.getFileIcon(candidate, { size: 'normal' });
+              if (!linkImg.isEmpty()) {
+                const dataUrl = linkImg.toDataURL();
+                appIconCache.set(raw, dataUrl);
+                return dataUrl;
+              }
+            }
+          } catch {
+            // fall through to direct getFileIcon
+          }
+        }
+        const iconImg = await app.getFileIcon(resolved, { size: 'normal' });
+        if (!iconImg.isEmpty()) {
+          const dataUrl = iconImg.toDataURL();
+          appIconCache.set(raw, dataUrl);
+          return dataUrl;
+        }
+      }
+    } catch {
+      // ignore icon lookup failure
+    }
+    appIconCache.set(raw, null);
+    return null;
+  });
+
+  ipcMain.handle('island:get-quick-folders', () => {
+    const pictures = app.getPath('pictures');
+    const downloads = app.getPath('downloads');
+    const documents = app.getPath('documents');
+    const desktop = app.getPath('desktop');
+    const home = app.getPath('home');
+    const baseFolders: { name: string; path: string }[] = [
+      { name: 'Downloads', path: downloads },
+      { name: 'Documents', path: documents },
+      { name: 'Desktop', path: desktop },
+      { name: 'Pictures', path: pictures },
+      { name: 'Captures', path: path.join(pictures, 'Captures') },
+      { name: 'Music', path: app.getPath('music') },
+      { name: 'Videos', path: app.getPath('videos') },
+      { name: 'Home', path: home },
+      { name: 'AppData', path: app.getPath('appData') },
+      { name: 'Temp', path: app.getPath('temp') },
+    ];
+    const seenPaths = new Set(baseFolders.map((f) => f.path.toLowerCase()));
+    for (const parent of [desktop, downloads, documents, home]) {
+      try {
+        const entries = fs.readdirSync(parent, { withFileTypes: true });
+        for (const entry of entries) {
+          if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+          const full = path.join(parent, entry.name);
+          const key = full.toLowerCase();
+          if (seenPaths.has(key)) continue;
+          seenPaths.add(key);
+          baseFolders.push({ name: entry.name, path: full });
+        }
+      } catch {
+        // ignore unreadable directories
+      }
+    }
+    return baseFolders;
+  });
+
+  ipcMain.handle('island:get-recent-files', () => {
+    const recentDir = path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'Recent');
+    try {
+      const files = fs
+        .readdirSync(recentDir, { withFileTypes: true })
+        .filter((d) => d.isFile() && /\.lnk$/i.test(d.name))
+        .map((d) => {
+          const full = path.join(recentDir, d.name);
+          let mtime = 0;
+          try {
+            mtime = fs.statSync(full).mtimeMs;
+          } catch {
+            mtime = 0;
+          }
+          return { name: d.name.replace(/\.lnk$/i, ''), full, mtime };
+        })
+        .sort((a, b) => b.mtime - a.mtime)
+        .slice(0, 20);
+
+      const results: { name: string; path: string; lnkPath: string; isDir: boolean }[] = [];
+      const seen = new Set<string>();
+      for (const item of files) {
+        try {
+          const link = shell.readShortcutLink(item.full);
+          const target = link.target;
+          if (!target || !fs.existsSync(target)) continue;
+          const key = target.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const isDir = fs.statSync(target).isDirectory();
+          results.push({
+            name: path.basename(target) || item.name,
+            path: target,
+            lnkPath: item.full,
+            isDir,
+          });
+          if (results.length >= 6) break;
+        } catch {
+          // ignore broken shortcut
+        }
+      }
+      return results;
+    } catch {
+      return [];
+    }
+  });
+
+  ipcMain.handle('island:open-target', async (_event, target: string) => {
+    const raw = (target || '').trim();
+    if (!raw) return false;
+    try {
+      if (raw.startsWith('cmd:')) {
+        const cmdText = raw.slice(4).trim();
+        if (!cmdText) return false;
+        spawn('cmd.exe', ['/c', 'start', 'cmd.exe', '/k', cmdText], {
+          detached: true,
+          stdio: 'ignore',
+        }).unref();
+        return true;
+      }
+      if (raw.startsWith('appsFolder:')) {
+        const appId = raw.slice('appsFolder:'.length);
+        spawn('explorer.exe', [`shell:AppsFolder\\${appId}`], {
+          detached: true,
+          stdio: 'ignore',
+        }).unref();
+        return true;
+      }
+      if (raw === 'system:recycle-bin') {
+        spawn('explorer.exe', ['shell:RecycleBinFolder'], { detached: true, stdio: 'ignore' }).unref();
+        return true;
+      }
+      if (raw === 'system:lock') {
+        spawn('rundll32.exe', ['user32.dll,LockWorkStation'], { detached: true, stdio: 'ignore' }).unref();
+        return true;
+      }
+      if (raw === 'system:sleep') {
+        spawn('rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0'], { detached: true, stdio: 'ignore' }).unref();
+        return true;
+      }
+      if (raw === 'system:shutdown') {
+        spawn('shutdown.exe', ['/s', '/t', '0'], { detached: true, stdio: 'ignore' }).unref();
+        return true;
+      }
+      if (raw === 'system:restart') {
+        spawn('shutdown.exe', ['/r', '/t', '0'], { detached: true, stdio: 'ignore' }).unref();
+        return true;
+      }
+      if (raw === 'system:signout') {
+        spawn('shutdown.exe', ['/l'], { detached: true, stdio: 'ignore' }).unref();
+        return true;
+      }
+      if (raw === 'system:empty-recycle-bin' || raw === 'system:toggle-windows-theme') {
+        if (bridgeProcess?.stdin?.writable) {
+          bridgeProcess.stdin.write(`${raw}\n`);
+          return true;
+        }
+        return false;
+      }
+      if (/^(https?:|ms-settings:|ms-screenclip:)/i.test(raw)) {
+        await shell.openExternal(raw);
+        return true;
+      }
+      if (/^[a-z0-9_.-]+\.exe$/i.test(raw) && !fs.existsSync(raw)) {
+        spawn(raw, [], { detached: true, stdio: 'ignore' }).unref();
+        return true;
+      }
+      const expanded = raw
+        .replace(/^~(?=$|[\\/])/, app.getPath('home'))
+        .replace(/%([^%]+)%/g, (_, k) => process.env[k] || `%${k}%`);
+      const err = await shell.openPath(expanded);
+      return err === '';
+    } catch {
+      return false;
     }
   });
 
@@ -1243,6 +2440,35 @@ app.whenReady().then(() => {
     return false;
   });
 
+  ipcMain.on('island:drag-clipboard-item', (event, id: string) => {
+    const item = clipboardHistory.find((entry) => entry.id === id);
+    if (!item) return;
+    try {
+      if (item.kind === 'image' && item.imageDataUrl) {
+        const base64 = item.imageDataUrl.split(',')[1];
+        if (!base64) return;
+        const buf = Buffer.from(base64, 'base64');
+        const img = nativeImage.createFromBuffer(buf);
+        const pngOut = img.isEmpty() ? buf : img.toPNG();
+        const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '');
+        const tempFile = path.join(os.tmpdir(), `adyber-clip-${safeId}.png`);
+        fs.writeFileSync(tempFile, pngOut);
+        let icon = img.isEmpty()
+          ? createAppIcon().resize({ width: 32, height: 32 })
+          : img.resize({ width: 64 });
+        if (icon.isEmpty()) {
+          icon = createAppIcon().resize({ width: 32, height: 32 });
+        }
+        event.sender.startDrag({ file: tempFile, icon });
+      } else if (item.kind === 'files' && item.files && item.files.length > 0) {
+        const icon = createAppIcon().resize({ width: 32, height: 32 });
+        event.sender.startDrag({ file: item.files[0], icon });
+      }
+    } catch {
+      // Ignore native drag errors
+    }
+  });
+
   ipcMain.handle('island:toggle-pin-clipboard', (_event, id: string) => {
     clipboardHistory = clipboardHistory
       .map((entry) => (entry.id === id ? { ...entry, pinned: !entry.pinned } : entry))
@@ -1266,9 +2492,262 @@ app.whenReady().then(() => {
     return clipboardHistory;
   });
 
+  // File Shelf (persistent drag-and-drop tray)
+  interface StoredShelfEntry {
+    path: string;
+    addedAt: number;
+  }
+  const shelfFilePath = () => path.join(app.getPath('userData'), 'file-shelf.json');
+  const loadShelfEntries = (): StoredShelfEntry[] => {
+    try {
+      if (!fs.existsSync(shelfFilePath())) return [];
+      const raw = JSON.parse(fs.readFileSync(shelfFilePath(), 'utf8')) as unknown;
+      if (!Array.isArray(raw)) return [];
+      return raw.filter(
+        (x): x is StoredShelfEntry =>
+          Boolean(x) && typeof x === 'object' && typeof (x as StoredShelfEntry).path === 'string'
+      );
+    } catch {
+      return [];
+    }
+  };
+  let shelfEntries: StoredShelfEntry[] = loadShelfEntries();
+  const saveShelfEntries = () => {
+    try {
+      fs.writeFileSync(shelfFilePath(), JSON.stringify(shelfEntries, null, 2), 'utf8');
+    } catch {
+      // ignore disk write error
+    }
+  };
+  const hydrateShelfItems = () => {
+    const valid: StoredShelfEntry[] = [];
+    const hydrated: {
+      id: string;
+      name: string;
+      path: string;
+      sizeBytes: number;
+      isDir: boolean;
+      addedAt: number;
+      thumbDataUrl?: string;
+    }[] = [];
+    for (const entry of shelfEntries) {
+      try {
+        if (!fs.existsSync(entry.path)) continue;
+        const st = fs.statSync(entry.path);
+        const isDir = st.isDirectory();
+        valid.push(entry);
+        let thumbDataUrl: string | undefined;
+        if (!isDir && /\.(png|jpe?g|webp|gif|bmp)$/i.test(entry.path) && st.size <= 12 * 1024 * 1024) {
+          const img = nativeImage.createFromPath(entry.path);
+          if (!img.isEmpty()) {
+            thumbDataUrl = img.resize({ width: 96 }).toDataURL();
+          }
+        }
+        hydrated.push({
+          id: entry.path,
+          name: path.basename(entry.path) || entry.path,
+          path: entry.path,
+          sizeBytes: isDir ? 0 : st.size,
+          isDir,
+          addedAt: entry.addedAt,
+          thumbDataUrl,
+        });
+      } catch {
+        // skip unreadable item
+      }
+    }
+    if (valid.length !== shelfEntries.length) {
+      shelfEntries = valid;
+      saveShelfEntries();
+    }
+    return hydrated;
+  };
+
+  ipcMain.handle('island:get-shelf-files', () => hydrateShelfItems());
+
+  ipcMain.handle('island:add-shelf-files', (_event, paths: string[]) => {
+    const incoming = Array.isArray(paths) ? paths : [];
+    const now = Date.now();
+    for (const p of incoming) {
+      const clean = (p || '').trim();
+      if (!clean || !fs.existsSync(clean)) continue;
+      if (shelfEntries.some((e) => e.path.toLowerCase() === clean.toLowerCase())) continue;
+      shelfEntries.unshift({ path: clean, addedAt: now });
+    }
+    shelfEntries = shelfEntries.slice(0, 40);
+    saveShelfEntries();
+    return hydrateShelfItems();
+  });
+
+  ipcMain.handle(
+    'island:save-dropped-browser-image',
+    async (
+      _event,
+      payload: { url?: string; dataUrl?: string; name?: string }
+    ) => {
+      try {
+        const cacheDir = path.join(app.getPath('userData'), 'shelf-cache');
+        if (!fs.existsSync(cacheDir)) fs.mkdirSync(cacheDir, { recursive: true });
+
+        let buf: Buffer | null = null;
+        let ext = 'png';
+        let baseName = (payload.name || '').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.[^.]+$/, '');
+
+        const dataUrl = payload.dataUrl || (payload.url?.startsWith('data:image/') ? payload.url : '');
+        if (dataUrl) {
+          const m = dataUrl.match(/^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/);
+          if (m) {
+            ext = m[1].toLowerCase().replace('jpeg', 'jpg').replace('svg+xml', 'svg');
+            buf = Buffer.from(m[2], 'base64');
+          }
+        } else if (payload.url && /^https?:\/\//i.test(payload.url)) {
+          const res = await fetch(payload.url);
+          if (res.ok) {
+            const ct = (res.headers.get('content-type') || '').toLowerCase();
+            if (ct.includes('jpeg') || ct.includes('jpg')) ext = 'jpg';
+            else if (ct.includes('webp')) ext = 'webp';
+            else if (ct.includes('gif')) ext = 'gif';
+            else if (ct.includes('svg')) ext = 'svg';
+            else if (ct.includes('png')) ext = 'png';
+            else {
+              const urlExt = payload.url.split('?')[0].match(/\.(png|jpe?g|webp|gif|bmp|svg)$/i)?.[1];
+              if (urlExt) ext = urlExt.toLowerCase().replace('jpeg', 'jpg');
+            }
+            if (!baseName) {
+              const rawName = path.basename(payload.url.split('?')[0]).replace(/\.[^.]+$/, '');
+              baseName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 40);
+            }
+            buf = Buffer.from(await res.arrayBuffer());
+          }
+        }
+
+        if (!buf || buf.length === 0) return hydrateShelfItems();
+        const fileName = `${baseName || 'image'}-${Date.now()}.${ext}`;
+        const outPath = path.join(cacheDir, fileName);
+        fs.writeFileSync(outPath, buf);
+        shelfEntries.unshift({ path: outPath, addedAt: Date.now() });
+        shelfEntries = shelfEntries.slice(0, 40);
+        saveShelfEntries();
+      } catch {
+        // ignore failed browser image fetch
+      }
+      return hydrateShelfItems();
+    }
+  );
+
+  ipcMain.handle('island:pick-shelf-files', async () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return hydrateShelfItems();
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Add files to File Shelf',
+      properties: ['openFile', 'multiSelections'],
+    });
+    if (!res.canceled && res.filePaths.length > 0) {
+      const now = Date.now();
+      for (const p of res.filePaths) {
+        if (!fs.existsSync(p)) continue;
+        if (shelfEntries.some((e) => e.path.toLowerCase() === p.toLowerCase())) continue;
+        shelfEntries.unshift({ path: p, addedAt: now });
+      }
+      shelfEntries = shelfEntries.slice(0, 40);
+      saveShelfEntries();
+    }
+    return hydrateShelfItems();
+  });
+
+  ipcMain.handle('island:remove-shelf-file', (_event, filePath: string) => {
+    shelfEntries = shelfEntries.filter((e) => e.path.toLowerCase() !== (filePath || '').toLowerCase());
+    saveShelfEntries();
+    return hydrateShelfItems();
+  });
+
+  ipcMain.handle('island:clear-shelf-files', () => {
+    shelfEntries = [];
+    saveShelfEntries();
+    return [];
+  });
+
+  ipcMain.on('island:reveal-in-folder', (_event, filePath: string) => {
+    if (filePath && fs.existsSync(filePath)) {
+      shell.showItemInFolder(filePath);
+    }
+  });
+
+  ipcMain.on('island:drag-shelf-files', async (event, paths: string[]) => {
+    const existing = (Array.isArray(paths) ? paths : []).filter((p) => p && fs.existsSync(p));
+    if (existing.length === 0) return;
+    try {
+      let icon = createAppIcon().resize({ width: 32, height: 32 });
+      const first = existing[0];
+      if (/\.(png|jpe?g|webp|gif|bmp)$/i.test(first)) {
+        const preview = nativeImage.createFromPath(first);
+        if (!preview.isEmpty()) icon = preview.resize({ width: 64 });
+      } else {
+        try {
+          const fileIcon = await app.getFileIcon(first, { size: 'normal' });
+          if (!fileIcon.isEmpty()) icon = fileIcon;
+        } catch {
+          // fallback to app icon
+        }
+      }
+      event.sender.startDrag({
+        file: existing[0],
+        files: existing,
+        icon,
+      });
+    } catch {
+      // ignore drag errors
+    }
+  });
+
   createOverlayWindow();
   startWindowsBridge();
   startClipboardWatcher();
+
+  tray = new Tray(createAppIcon().resize({ width: 16, height: 16 }));
+  tray.setToolTip('Adyber Island');
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      {
+        label: 'Show Adyber Island',
+        click: () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.setOpacity(1);
+            mainWindow.showInactive();
+            mainWindow.setAlwaysOnTop(true, 'screen-saver', 1);
+            mainWindow.moveTop();
+          }
+        },
+      },
+      {
+        label: 'Screenshot',
+        click: () => {
+          void startScreenCaptureOverlay('screenshot');
+        },
+      },
+      {
+        label: 'QR Scanner',
+        click: () => {
+          void startScreenCaptureOverlay('qr');
+        },
+      },
+      { type: 'separator' },
+      {
+        label: 'Quit',
+        click: () => {
+          bridgeProcess?.kill();
+          app.quit();
+        },
+      },
+    ])
+  );
+  tray.on('click', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setOpacity(1);
+      mainWindow.showInactive();
+      mainWindow.setAlwaysOnTop(true, 'screen-saver', 1);
+      mainWindow.moveTop();
+    }
+  });
 
   screen.on('display-metrics-changed', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -1276,6 +2755,14 @@ app.whenReady().then(() => {
     const x = Math.round(primary.bounds.x + (primary.bounds.width - OVERLAY_WIDTH) / 2);
     mainWindow.setPosition(x, primary.bounds.y);
   });
+});
+
+app.on('before-quit', () => {
+  globalShortcut.unregisterAll();
+  bridgeProcess?.kill();
+  if (tray && !tray.isDestroyed()) {
+    tray.destroy();
+  }
 });
 
 app.on('window-all-closed', () => {

@@ -38,24 +38,26 @@ export function formatTimerClock(totalSec: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-export function formatStopwatchClock(ms: number, showTenths = false): string {
+export function formatStopwatchClock(ms: number, showCentis = false): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
   const hrs = Math.floor(totalSec / 3600);
   const mins = Math.floor((totalSec % 3600) / 60);
   const secs = totalSec % 60;
-  const tenths = Math.floor((ms % 1000) / 100);
-  const base =
-    hrs > 0
-      ? `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
-      : `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-  return showTenths ? `${base}.${tenths}` : base;
+  if (showCentis) {
+    const cs = Math.floor((ms % 1000) / 10);
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}:${String(cs).padStart(2, '0')}`;
+  }
+  return hrs > 0
+    ? `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+    : `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 interface CalendarTimerPanelProps {
+  timerTotalSec: number;
   timerRemainingSec: number;
   timerRunning: boolean;
   timerDone: boolean;
-  onSelectTimerPreset: (sec: number) => void;
+  onStartTimerWithSec: (sec: number) => void;
   onToggleTimer: () => void;
   onResetTimer: () => void;
   swElapsedMs: number;
@@ -64,11 +66,50 @@ interface CalendarTimerPanelProps {
   onResetStopwatch: () => void;
 }
 
+function WheelColumn({
+  label,
+  value,
+  max,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  max: number;
+  onChange: (next: number) => void;
+}) {
+  const wrap = (n: number) => ((n % (max + 1)) + (max + 1)) % (max + 1);
+  const prev = wrap(value - 1);
+  const next = wrap(value + 1);
+  const pad = (n: number) => String(n).padStart(2, '0');
+
+  return (
+    <div
+      className="wheel-col"
+      onWheel={(e) => {
+        e.preventDefault();
+        if (e.deltaY > 0) onChange(next);
+        else if (e.deltaY < 0) onChange(prev);
+      }}
+      title={`Scroll to adjust ${label.toLowerCase()}`}
+    >
+      <span className="wheel-label">{label}</span>
+      <button type="button" className="wheel-adj" onClick={() => onChange(prev)}>
+        {pad(prev)}
+      </button>
+      <div className="wheel-cur">{pad(value)}</div>
+      <button type="button" className="wheel-adj" onClick={() => onChange(next)}>
+        {pad(next)}
+      </button>
+    </div>
+  );
+}
+
 export default function CalendarTimerPanel({
+  timerTotalSec,
   timerRemainingSec,
   timerRunning,
   timerDone,
-  onSelectTimerPreset,
+  onStartTimerWithSec,
   onToggleTimer,
   onResetTimer,
   swElapsedMs,
@@ -94,12 +135,16 @@ export default function CalendarTimerPanel({
 
   const [noteDraft, setNoteDraft] = useState(() => marks[todayKey]?.note || '');
   const [noteColor, setNoteColor] = useState(() => marks[todayKey]?.color || MARK_COLORS[0]);
+  const [isEditingMark, setIsEditingMark] = useState(false);
+  const [ymPickerOpen, setYmPickerOpen] = useState(false);
 
   const [rightMode, setRightMode] = useState<'timer' | 'stopwatch'>(
     swRunning ? 'stopwatch' : 'timer'
   );
-  const [customHours, setCustomHours] = useState('0');
-  const [customMins, setCustomMins] = useState('30');
+  const [pickHrs, setPickHrs] = useState(0);
+  const [pickMins, setPickMins] = useState(30);
+  const [pickSecs, setPickSecs] = useState(0);
+  const [laps, setLaps] = useState<number[]>([]);
 
   useEffect(() => {
     try {
@@ -114,6 +159,7 @@ export default function CalendarTimerPanel({
     const existing = marks[key];
     setNoteDraft(existing?.note || '');
     setNoteColor(existing?.color || MARK_COLORS[0]);
+    setIsEditingMark(false);
   };
 
   const saveMark = () => {
@@ -124,16 +170,19 @@ export default function CalendarTimerPanel({
         delete copy[selectedKey];
         return copy;
       });
+      setIsEditingMark(false);
       return;
     }
     setMarks((prev) => ({
       ...prev,
       [selectedKey]: { note: trimmed, color: noteColor },
     }));
+    setIsEditingMark(false);
   };
 
   const clearMark = () => {
     setNoteDraft('');
+    setIsEditingMark(false);
     setMarks((prev) => {
       const copy = { ...prev };
       delete copy[selectedKey];
@@ -189,118 +238,200 @@ export default function CalendarTimerPanel({
     selectDate(todayKey);
   };
 
-  const applyCustomTimer = () => {
-    const h = Math.max(0, Math.min(23, parseInt(customHours || '0', 10) || 0));
-    const m = Math.max(0, Math.min(59, parseInt(customMins || '0', 10) || 0));
-    const total = h * 3600 + m * 60;
-    if (total > 0) {
-      onSelectTimerPreset(total);
-    }
-  };
-
   const selectedMark = marks[selectedKey];
+  const timerActiveView = timerRunning || timerDone || (timerRemainingSec > 0 && timerRemainingSec < timerTotalSec);
+  const pickedTotalSec = pickHrs * 3600 + pickMins * 60 + pickSecs;
+  const ringRadius = 58;
+  const ringCirc = 2 * Math.PI * ringRadius;
+  const ringProgress =
+    timerTotalSec > 0 ? Math.max(0, Math.min(1, timerRemainingSec / timerTotalSec)) : 0;
+  const ringOffset = ringCirc * (1 - ringProgress);
 
   return (
     <div className="cal-timer-grid">
       <div className="cal-panel">
         <div className="cal-header">
-          <button type="button" className="cal-nav-btn" onClick={prevMonth} title="Previous month">
-            ‹
+          <button
+            type="button"
+            className={`cal-ym-trigger ${ymPickerOpen ? 'open' : ''}`}
+            onClick={() => setYmPickerOpen((o) => !o)}
+            title="Choose month & year"
+          >
+            <span>{MONTHS[viewMonth]} {viewYear}</span>
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
           </button>
-          <div className="cal-ym-controls">
-            <select
-              className="cal-month-select"
-              value={viewMonth}
-              onChange={(e) => setViewMonth(Number(e.target.value))}
-              aria-label="Month"
-            >
-              {MONTHS.map((m, idx) => (
-                <option key={m} value={idx}>
-                  {m.slice(0, 3)}
-                </option>
-              ))}
-            </select>
-            <input
-              type="number"
-              className="cal-year-input"
-              min={1900}
-              max={2200}
-              value={viewYear}
-              onChange={(e) => {
-                const v = parseInt(e.target.value, 10);
-                if (!Number.isNaN(v)) setViewYear(Math.max(1900, Math.min(2200, v)));
-              }}
-              aria-label="Year"
-            />
-          </div>
-          <button type="button" className="cal-nav-btn" onClick={nextMonth} title="Next month">
-            ›
-          </button>
-          <button type="button" className="cal-today-btn" onClick={jumpToday}>
-            Today
-          </button>
-        </div>
 
-        <div className="cal-weekdays">
-          {WEEKDAYS.map((w) => (
-            <span key={w}>{w}</span>
-          ))}
-        </div>
-
-        <div className="cal-days-grid">
-          {cells.map((c) => {
-            const isToday = c.key === todayKey;
-            const isSelected = c.key === selectedKey;
-            const mark = marks[c.key];
-            return (
-              <button
-                key={c.key}
-                type="button"
-                className={`cal-day ${c.inMonth ? '' : 'muted'} ${isToday ? 'today' : ''} ${isSelected ? 'selected' : ''}`}
-                onClick={() => selectDate(c.key)}
-                title={mark ? `${c.key}: ${mark.note}` : c.key}
-              >
-                <span>{c.day}</span>
-                {mark && (
-                  <span className="cal-day-dot" style={{ background: mark.color }} />
-                )}
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="cal-mark-bar">
-          <div className="cal-mark-colors">
-            {MARK_COLORS.map((c) => (
-              <button
-                key={c}
-                type="button"
-                className={`cal-color-dot ${noteColor === c ? 'active' : ''}`}
-                style={{ background: c }}
-                onClick={() => setNoteColor(c)}
-                aria-label={`Mark color ${c}`}
-              />
-            ))}
-          </div>
-          <input
-            type="text"
-            className="cal-mark-input"
-            placeholder={`Mark ${selectedKey}...`}
-            value={noteDraft}
-            onChange={(e) => setNoteDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') saveMark();
-            }}
-          />
-          <button type="button" className="cal-mark-btn" onClick={saveMark}>
-            {selectedMark ? 'Update' : 'Mark'}
-          </button>
-          {selectedMark && (
-            <button type="button" className="cal-mark-clear" onClick={clearMark} title="Remove mark">
-              ×
+          <div className="cal-header-right">
+            <button type="button" className="cal-today-btn" onClick={jumpToday}>
+              Today
             </button>
-          )}
+            <div className="cal-nav-group">
+              <button type="button" className="cal-nav-btn" onClick={prevMonth} title="Previous month" aria-label="Previous month">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                  <polyline points="15 18 9 12 15 6" />
+                </svg>
+              </button>
+              <button type="button" className="cal-nav-btn" onClick={nextMonth} title="Next month" aria-label="Next month">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                  <polyline points="9 18 15 12 9 6" />
+                </svg>
+              </button>
+            </div>
+          </div>
         </div>
+
+        {ymPickerOpen ? (
+          <div className="cal-ym-popover">
+            <div className="cal-ym-year-bar">
+              <button
+                type="button"
+                className="cal-nav-btn"
+                onClick={() => setViewYear((y) => Math.max(1900, y - 1))}
+                aria-label="Previous year"
+              >
+                ‹
+              </button>
+              <input
+                type="number"
+                className="cal-ym-year-edit"
+                min={1900}
+                max={2200}
+                value={viewYear}
+                onChange={(e) => {
+                  const v = parseInt(e.target.value, 10);
+                  if (!Number.isNaN(v)) setViewYear(Math.max(1900, Math.min(2200, v)));
+                }}
+              />
+              <button
+                type="button"
+                className="cal-nav-btn"
+                onClick={() => setViewYear((y) => Math.min(2200, y + 1))}
+                aria-label="Next year"
+              >
+                ›
+              </button>
+            </div>
+            <div className="cal-ym-months-grid">
+              {MONTHS.map((m, idx) => (
+                <button
+                  key={m}
+                  type="button"
+                  className={`cal-ym-month-btn ${viewMonth === idx ? 'active' : ''}`}
+                  onClick={() => {
+                    setViewMonth(idx);
+                    setYmPickerOpen(false);
+                  }}
+                >
+                  {m.slice(0, 3)}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="cal-weekdays">
+              {WEEKDAYS.map((w) => (
+                <span key={w}>{w}</span>
+              ))}
+            </div>
+
+            <div className="cal-days-grid">
+              {cells.map((c) => {
+                const isToday = c.key === todayKey;
+                const isSelected = c.key === selectedKey;
+                const mark = marks[c.key];
+                return (
+                  <button
+                    key={c.key}
+                    type="button"
+                    className={`cal-day ${c.inMonth ? '' : 'muted'} ${isToday ? 'today' : ''} ${isSelected ? 'selected' : ''} ${mark ? 'marked' : ''}`}
+                    style={
+                      mark
+                        ? isSelected
+                          ? { boxShadow: `0 0 0 1.5px ${mark.color}` }
+                          : { borderColor: mark.color }
+                        : undefined
+                    }
+                    onClick={() => selectDate(c.key)}
+                    title={mark ? `${c.key}: ${mark.note}` : c.key}
+                  >
+                    <span>{c.day}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        )}
+
+        {selectedMark && !isEditingMark ? (
+          <div className="cal-mark-bar cal-mark-view">
+            <span className="cal-mark-badge-dot" style={{ background: selectedMark.color }} />
+            <span className="cal-mark-view-name" title={selectedMark.note}>
+              {selectedMark.note}
+            </span>
+            <div className="cal-mark-view-actions">
+              <button
+                type="button"
+                className="cal-mark-icon-btn"
+                onClick={() => {
+                  setNoteDraft(selectedMark.note);
+                  setNoteColor(selectedMark.color);
+                  setIsEditingMark(true);
+                }}
+                title="Edit mark"
+                aria-label="Edit mark"
+              >
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                className="cal-mark-icon-btn delete"
+                onClick={clearMark}
+                title="Remove mark"
+                aria-label="Remove mark"
+              >
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M3 6h18" />
+                  <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" />
+                  <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
+                </svg>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="cal-mark-bar">
+            <div className="cal-mark-colors">
+              {MARK_COLORS.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  className={`cal-color-dot ${noteColor === c ? 'active' : ''}`}
+                  style={{ background: c }}
+                  onClick={() => setNoteColor(c)}
+                  aria-label={`Mark color ${c}`}
+                />
+              ))}
+            </div>
+            <input
+              type="text"
+              className="cal-mark-input"
+              placeholder={`Mark ${selectedKey}...`}
+              value={noteDraft}
+              onChange={(e) => setNoteDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') saveMark();
+                if (e.key === 'Escape' && selectedMark) setIsEditingMark(false);
+              }}
+            />
+            <button type="button" className="cal-mark-btn" onClick={saveMark}>
+              {selectedMark ? 'Save' : 'Mark'}
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="timer-panel">
@@ -336,63 +467,126 @@ export default function CalendarTimerPanel({
 
         {rightMode === 'timer' ? (
           <div className="timer-body">
-            <div className={`timer-readout ${timerDone ? 'done' : ''}`}>
-              {timerDone ? '00:00' : formatTimerClock(timerRemainingSec)}
-            </div>
+            {timerActiveView ? (
+              <>
+                <div className="timer-ring-wrap">
+                  <svg className="timer-ring-svg" width="136" height="136" viewBox="0 0 136 136">
+                    <circle
+                      className="timer-ring-bg"
+                      cx="68"
+                      cy="68"
+                      r={ringRadius}
+                      strokeWidth="5.5"
+                      fill="none"
+                    />
+                    <circle
+                      className="timer-ring-fg"
+                      cx="68"
+                      cy="68"
+                      r={ringRadius}
+                      strokeWidth="5.5"
+                      fill="none"
+                      strokeDasharray={ringCirc}
+                      strokeDashoffset={ringOffset}
+                      strokeLinecap="round"
+                    />
+                  </svg>
+                  <div className={`timer-ring-text ${timerDone ? 'done' : ''}`}>
+                    {timerDone ? '00:00' : formatTimerClock(timerRemainingSec)}
+                  </div>
+                </div>
 
-            <div className="timer-picker-box">
-              <div className="timer-picker-field">
-                <input
-                  type="number"
-                  min={0}
-                  max={23}
-                  className="timer-num-input"
-                  value={customHours}
-                  onChange={(e) => setCustomHours(e.target.value)}
-                  aria-label="Hours"
-                />
-                <span className="timer-unit">hr</span>
-              </div>
-              <span className="timer-colon">:</span>
-              <div className="timer-picker-field">
-                <input
-                  type="number"
-                  min={0}
-                  max={59}
-                  className="timer-num-input"
-                  value={customMins}
-                  onChange={(e) => setCustomMins(e.target.value)}
-                  aria-label="Minutes"
-                />
-                <span className="timer-unit">min</span>
-              </div>
-              <button type="button" className="timer-set-btn" onClick={applyCustomTimer}>
-                Set
-              </button>
-            </div>
+                <div className="timer-actions">
+                  <button type="button" className="timer-action-btn" onClick={onResetTimer}>
+                    End
+                  </button>
+                  <button type="button" className="timer-action-btn primary" onClick={onToggleTimer}>
+                    {timerRunning ? 'Pause' : timerDone ? 'Restart' : 'Resume'}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="wheel-picker">
+                  <WheelColumn label="HR" value={pickHrs} max={23} onChange={setPickHrs} />
+                  <span className="wheel-sep">:</span>
+                  <WheelColumn label="MIN" value={pickMins} max={59} onChange={setPickMins} />
+                  <span className="wheel-sep">:</span>
+                  <WheelColumn label="SEC" value={pickSecs} max={59} onChange={setPickSecs} />
+                </div>
 
-            <div className="timer-actions">
-              <button type="button" className="timer-action-btn primary" onClick={onToggleTimer}>
-                {timerRunning ? 'Pause' : 'Start'}
-              </button>
-              <button type="button" className="timer-action-btn" onClick={onResetTimer}>
-                Reset
-              </button>
-            </div>
+                <div className="timer-actions">
+                  <button
+                    type="button"
+                    className="timer-action-btn primary"
+                    disabled={pickedTotalSec <= 0}
+                    onClick={() => {
+                      if (pickedTotalSec > 0) onStartTimerWithSec(pickedTotalSec);
+                    }}
+                  >
+                    Start
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         ) : (
           <div className="timer-body">
-            <div className="timer-readout">{formatStopwatchClock(swElapsedMs, true)}</div>
-            <span className="timer-sub-hint">
-              {swRunning ? 'Running in island bar' : 'Paused'}
-            </span>
+            <div className="timer-readout sw-readout">
+              {formatStopwatchClock(swElapsedMs, true)}
+            </div>
+
+            {laps.length > 0 && (
+              <div className="sw-laps-list">
+                {laps.map((lapMs, idx) => (
+                  <div key={`${idx}-${lapMs}`} className="sw-lap-row">
+                    <span>Lap {laps.length - idx}</span>
+                    <span>{formatStopwatchClock(lapMs, true)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
             <div className="timer-actions">
-              <button type="button" className="timer-action-btn primary" onClick={onToggleStopwatch}>
-                {swRunning ? 'Pause' : 'Start'}
-              </button>
-              <button type="button" className="timer-action-btn" onClick={onResetStopwatch}>
-                Reset
-              </button>
+              {swRunning ? (
+                <>
+                  <button
+                    type="button"
+                    className="timer-action-btn"
+                    onClick={() => setLaps((prev) => [swElapsedMs, ...prev])}
+                  >
+                    Lap
+                  </button>
+                  <button type="button" className="timer-action-btn primary" onClick={onToggleStopwatch}>
+                    Stop
+                  </button>
+                </>
+              ) : swElapsedMs > 0 ? (
+                <>
+                  <button
+                    type="button"
+                    className="timer-action-btn"
+                    onClick={() => {
+                      setLaps([]);
+                      onResetStopwatch();
+                    }}
+                  >
+                    Reset
+                  </button>
+                  <button type="button" className="timer-action-btn primary" onClick={onToggleStopwatch}>
+                    Resume
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button type="button" className="timer-action-btn" disabled>
+                    Lap
+                  </button>
+                  <button type="button" className="timer-action-btn primary" onClick={onToggleStopwatch}>
+                    Start
+                  </button>
+                </>
+              )}
             </div>
           </div>
         )}

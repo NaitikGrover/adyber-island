@@ -168,8 +168,195 @@ public static class DdcBrightnessHelper {
         return false;
     }
 }
+
+public static class WindowFocusHelper {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+    public struct MONITORINFO {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public int dwFlags;
+    }
+
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+    [DllImport("user32.dll", CharSet = CharSet.Auto)] private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+    [DllImport("user32.dll", CharSet = CharSet.Auto)] private static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+
+    public static void GetActiveWindowInfo(out string procName, out bool isFullscreen) {
+        procName = "";
+        isFullscreen = false;
+        try {
+            IntPtr hwnd = GetForegroundWindow();
+            if (hwnd == IntPtr.Zero) return;
+
+            uint pid = 0;
+            GetWindowThreadProcessId(hwnd, out pid);
+            if (pid != 0) {
+                var p = System.Diagnostics.Process.GetProcessById((int)pid);
+                procName = p.ProcessName.ToLowerInvariant() + ".exe";
+            }
+
+            var sb = new System.Text.StringBuilder(64);
+            GetClassName(hwnd, sb, sb.Capacity);
+            string cls = sb.ToString();
+            if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd") {
+                return;
+            }
+
+            RECT wr;
+            if (!GetWindowRect(hwnd, out wr)) return;
+            IntPtr mon = MonitorFromWindow(hwnd, 2);
+            var mi = new MONITORINFO();
+            mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+            if (GetMonitorInfo(mon, ref mi)) {
+                isFullscreen = (wr.Left <= mi.rcMonitor.Left && wr.Top <= mi.rcMonitor.Top &&
+                                wr.Right >= mi.rcMonitor.Right && wr.Bottom >= mi.rcMonitor.Bottom);
+            }
+        } catch {}
+    }
+}
+
+public static class AltShiftWatcher {
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
+    private static volatile bool _triggered = false;
+
+    public static void Start() {
+        var t = new Thread(() => {
+            bool armed = false;
+            bool otherKey = false;
+            DateTime armedAt = DateTime.MinValue;
+            DateTime lastFire = DateTime.MinValue;
+            while (true) {
+                try {
+                    bool alt = (GetAsyncKeyState(0x12) & 0x8000) != 0;
+                    bool shift = (GetAsyncKeyState(0x10) & 0x8000) != 0;
+                    if (alt && shift) {
+                        if (!armed) {
+                            armed = true;
+                            otherKey = false;
+                            armedAt = DateTime.UtcNow;
+                        } else if (!otherKey) {
+                            for (int vk = 0x20; vk <= 0x5A; vk++) {
+                                if ((GetAsyncKeyState(vk) & 0x8000) != 0) { otherKey = true; break; }
+                            }
+                            if (!otherKey && ((GetAsyncKeyState(0x09) & 0x8000) != 0 || (GetAsyncKeyState(0x0D) & 0x8000) != 0 || (GetAsyncKeyState(0x1B) & 0x8000) != 0)) {
+                                otherKey = true;
+                            }
+                        }
+                    } else if (armed) {
+                        var now = DateTime.UtcNow;
+                        if (!otherKey && (now - armedAt).TotalMilliseconds < 1200 && (now - lastFire).TotalMilliseconds > 400) {
+                            lastFire = now;
+                            _triggered = true;
+                        }
+                        armed = false;
+                        otherKey = false;
+                    }
+                } catch {}
+                Thread.Sleep(25);
+            }
+        });
+        t.IsBackground = true;
+        t.Start();
+    }
+
+    public static bool ConsumeTriggered() {
+        if (!_triggered) return false;
+        _triggered = false;
+        return true;
+    }
+}
 "@
+Add-Type -TypeDefinition @"
+using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Runtime.InteropServices;
+
+public static class ShellIconExtractor {
+    [ComImport, Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellItemImageFactory {
+        void GetImage([In, MarshalAs(UnmanagedType.Struct)] SIZE size, [In] int flags, out IntPtr phbm);
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct SIZE { public int cx; public int cy; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct BITMAP {
+        public int bmType; public int bmWidth; public int bmHeight;
+        public int bmWidthBytes; public ushort bmPlanes; public ushort bmBitsPixel; public IntPtr bmBits;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct BITMAPINFOHEADER {
+        public int biSize; public int biWidth; public int biHeight;
+        public short biPlanes; public short biBitCount; public int biCompression;
+        public int biSizeImage; public int biXPelsPerMeter; public int biYPelsPerMeter;
+        public int biClrUsed; public int biClrImportant;
+    }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void SHCreateItemFromParsingName(string pszPath, IntPtr pbc, [MarshalAs(UnmanagedType.LPStruct)] Guid riid, out IShellItemImageFactory ppv);
+    [DllImport("gdi32.dll")]
+    static extern bool DeleteObject(IntPtr hObject);
+    [DllImport("gdi32.dll")]
+    static extern int GetObject(IntPtr hgdiobj, int cbBuffer, ref BITMAP lpvObject);
+    [DllImport("gdi32.dll")]
+    static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+    [DllImport("gdi32.dll")]
+    static extern bool DeleteDC(IntPtr hdc);
+    [DllImport("gdi32.dll")]
+    static extern int GetDIBits(IntPtr hdc, IntPtr hbmp, uint uStartScan, uint cScanLines, byte[] lpvBits, ref BITMAPINFOHEADER lpbi, uint uUsage);
+
+    public static string GetBase64(string parsingName, int size) {
+        IntPtr hbm = IntPtr.Zero;
+        try {
+            IShellItemImageFactory factory;
+            SHCreateItemFromParsingName(parsingName, IntPtr.Zero, typeof(IShellItemImageFactory).GUID, out factory);
+            factory.GetImage(new SIZE { cx = size, cy = size }, 0x00000008, out hbm);
+            if (hbm == IntPtr.Zero) return "";
+            BITMAP bm = new BITMAP();
+            GetObject(hbm, Marshal.SizeOf(typeof(BITMAP)), ref bm);
+            int w = bm.bmWidth;
+            int h = bm.bmHeight;
+            if (w <= 0 || h <= 0) return "";
+            var bmi = new BITMAPINFOHEADER();
+            bmi.biSize = Marshal.SizeOf(typeof(BITMAPINFOHEADER));
+            bmi.biWidth = w;
+            bmi.biHeight = -h;
+            bmi.biPlanes = 1;
+            bmi.biBitCount = 32;
+            bmi.biCompression = 0;
+            byte[] pixels = new byte[w * h * 4];
+            IntPtr hdc = CreateCompatibleDC(IntPtr.Zero);
+            try {
+                GetDIBits(hdc, hbm, 0, (uint)h, pixels, ref bmi, 0);
+            } finally {
+                DeleteDC(hdc);
+            }
+            using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb)) {
+                var data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+                Marshal.Copy(pixels, 0, data.Scan0, pixels.Length);
+                bmp.UnlockBits(data);
+                using (var ms = new MemoryStream()) {
+                    bmp.Save(ms, ImageFormat.Png);
+                    return Convert.ToBase64String(ms.ToArray());
+                }
+            }
+        } catch {
+            return "";
+        } finally {
+            if (hbm != IntPtr.Zero) DeleteObject(hbm);
+        }
+    }
+}
+"@ -ReferencedAssemblies System.Drawing
 [StdinHub]::Start()
+[AltShiftWatcher]::Start()
 
 $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
     $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
@@ -480,6 +667,61 @@ function Invoke-BridgeCommand($cmd) {
         Start-Process "$env:SystemRoot\System32\shutdown.exe" -ArgumentList "/s /t 0" -WindowStyle Hidden
         return
     }
+    if ($cmd -eq "system:signout") {
+        Start-Process "$env:SystemRoot\System32\shutdown.exe" -ArgumentList "/l" -WindowStyle Hidden
+        return
+    }
+    if ($cmd -eq "system:empty-recycle-bin") {
+        try { Clear-RecycleBin -Force -ErrorAction SilentlyContinue | Out-Null } catch {}
+        return
+    }
+    if ($cmd -eq "system:toggle-windows-theme") {
+        try {
+            $regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+            $cur = (Get-ItemProperty -Path $regPath -Name "AppsUseLightTheme" -ErrorAction SilentlyContinue).AppsUseLightTheme
+            $nextVal = if ($cur -eq 1) { 0 } else { 1 }
+            Set-ItemProperty -Path $regPath -Name "AppsUseLightTheme" -Value $nextVal -Type DWord
+            Set-ItemProperty -Path $regPath -Name "SystemUsesLightTheme" -Value $nextVal -Type DWord
+        } catch {}
+        return
+    }
+    if ($cmd.StartsWith("icon:")) {
+        $payload = $cmd.Substring(5)
+        $sep = $payload.IndexOf("|")
+        if ($sep -gt 0) {
+            $reqId = $payload.Substring(0, $sep)
+            $parsingName = $payload.Substring($sep + 1)
+            $b64 = [ShellIconExtractor]::GetBase64($parsingName, 32)
+            $dataUrl = if ($b64.Length -gt 0) { "data:image/png;base64,$b64" } else { "" }
+            Write-Output ((@{ iconReqId = $reqId; dataUrl = $dataUrl }) | ConvertTo-Json -Compress)
+        }
+        return
+    }
+    if ($cmd.StartsWith("apps:")) {
+        $reqId = $cmd.Substring(5)
+        $list = @()
+        try {
+            $list = @(Get-StartApps | ForEach-Object { @{ name = $_.Name; appId = $_.AppID } })
+        } catch {
+            $list = @()
+        }
+        $appPaths = @()
+        try {
+            $regKeys = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\*", "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\*" -ErrorAction SilentlyContinue
+            foreach ($k in $regKeys) {
+                $exe = ($k.'(default)' -as [string])
+                if ($exe) { $exe = $exe.Trim().Trim('"') }
+                if ($exe -and $exe -match '\.exe$' -and (Test-Path $exe)) {
+                    $desc = $null
+                    try { $desc = (Get-Item $exe).VersionInfo.FileDescription } catch {}
+                    if (-not $desc) { $desc = [System.IO.Path]::GetFileNameWithoutExtension($exe) }
+                    $appPaths += @{ name = $desc.Trim(); path = $exe }
+                }
+            }
+        } catch {}
+        Write-Output ((@{ appsReqId = $reqId; apps = $list; appPaths = $appPaths }) | ConvertTo-Json -Compress -Depth 4)
+        return
+    }
 
     if ($null -eq $mediaManager) { return }
     $session = $mediaManager.GetCurrentSession()
@@ -605,7 +847,7 @@ while ($true) {
                             $rawPos += $delta
                         }
                     }
-                    $posSec = [Math]::Max(0, [int][Math]::Round($rawPos))
+                    $posSec = [Math]::Max(0, [Math]::Round($rawPos, 2))
                     if ($durSec -gt 0 -and $posSec -gt $durSec) {
                         $posSec = $durSec
                     }
@@ -624,6 +866,12 @@ while ($true) {
         }
     }
 
+    $activeProc = ""
+    $isFull = $false
+    try {
+        [WindowFocusHelper]::GetActiveWindowInfo([ref]$activeProc, [ref]$isFull)
+    } catch {}
+
     $payload = @{
         gpuPct = $lastGpuPct
         netDownBps = $rxBps
@@ -636,6 +884,8 @@ while ($true) {
         bluetoothEnabled = [bool]$lastRadios.bluetoothEnabled
         airplaneMode = [bool]$lastRadios.airplaneMode
         hotspotEnabled = [bool]$lastHotspot
+        activeProcess = $activeProc
+        isFullscreen = [bool]$isFull
         battery = $battery
         media = $mediaObj
     } | ConvertTo-Json -Compress -Depth 4
@@ -643,8 +893,12 @@ while ($true) {
     [Console]::Out.WriteLine($payload)
     [Console]::Out.Flush()
 
-    for ($i = 0; $i -lt 8; $i++) {
+    for ($i = 0; $i -lt 16; $i++) {
+        if ([AltShiftWatcher]::ConsumeTriggered()) {
+            [Console]::Out.WriteLine('{"hotkey":"command"}')
+            [Console]::Out.Flush()
+        }
         if (-not [StdinHub]::Queue.IsEmpty) { break }
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds 50
     }
 }
