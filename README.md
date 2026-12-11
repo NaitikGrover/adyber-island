@@ -26,13 +26,13 @@
 <tr>
 <td width="50%">
 
-### 🪟 Notch, Pill & Liquid Glass
+### Notch, Pill & Liquid Glass
 Switch between top-edge **Notch** or floating **Pill** with **Apple Liquid Glass UI**, Dark, White, or custom colors. Drag-and-drop to customize both the **Closed Pill** and **Extended Menu**.
 
 </td>
 <td width="50%">
 
-### ⚡ Quick Command (`Alt + Shift`)
+### Quick Command (`Alt + Shift`)
 Launch any Windows app, open folders, calculate math (`15% of 200`), convert units (`5 km to miles`), run `> terminal` commands, or trigger power & theme actions.
 
 </td>
@@ -40,13 +40,13 @@ Launch any Windows app, open folders, calculate math (`15% of 200`), convert uni
 <tr>
 <td width="50%">
 
-### 📥 Drag-and-Drop File Shelf
+### Drag-and-Drop File Shelf
 Drop local files, folders, or **browser images** straight onto the notch to hold them across apps—then drag single files or **Drag All** anywhere.
 
 </td>
 <td width="50%">
 
-### 🎥 Screen Recorder & Tools
+### Screen Recorder & Tools
 Record **Screen**, **Window**, or **Custom Area** (with Mic), snip screenshots, extract **OCR Screen Text**, pick **HEX colors**, scan **QR codes**, and run **PC Booster**.
 
 </td>
@@ -54,13 +54,13 @@ Record **Screen**, **Window**, or **Custom Area** (with Mic), snip screenshots, 
 <tr>
 <td width="50%">
 
-### 📋 Clipboard & Notepad
+### Clipboard & Notepad
 Searchable clipboard history with pinning, image previews, and drag-and-drop—plus a multi-note rich-text **Notepad** with checklists.
 
 </td>
 <td width="50%">
 
-### 🎵 Media HUD & Timers
+### Media HUD & Timers
 Album art, playback & seek controls, live **synced lyrics**, monthly/yearly **Calendar**, countdown **Timer**, and **Stopwatch**.
 
 </td>
@@ -78,7 +78,7 @@ Album art, playback & seek controls, live **synced lyrics**, monthly/yearly **Ca
 ---
 
 <details>
-<summary><b>⌨️ Keyboard Shortcuts</b> (customizable in Settings → Hotkeys)</summary>
+<summary><b>Keyboard Shortcuts</b> (customizable in Settings → Hotkeys)</summary>
 
 <br />
 
@@ -98,7 +98,7 @@ Album art, playback & seek controls, live **synced lyrics**, monthly/yearly **Ca
 </details>
 
 <details>
-<summary><b>🛠️ Build from Source</b> (Node.js 20+ & Windows 10/11)</summary>
+<summary><b>Build from Source</b> (Node.js 20+ & Windows 10/11)</summary>
 
 <br />
 
