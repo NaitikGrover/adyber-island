@@ -313,6 +313,7 @@ export default function App() {
   const [now, setNow] = useState(() => new Date());
   const [closedWidth, setClosedWidth] = useState<number>(150);
   const closedBarRef = useRef<HTMLDivElement>(null);
+  const shellRef = useRef<HTMLDivElement>(null);
 
   const [systemState, setSystemState] = useState<SystemTelemetryState>({
     cpuPct: 0,
@@ -962,9 +963,9 @@ export default function App() {
     (settings.chosenAppsMode === 'hide' ? isChosenAppMatch : !isChosenAppMatch);
 
   const hiddenByFullscreen = settings.hideInFullscreen && Boolean(systemState.isFullscreen);
-  const tuckedByAutoHide =
-    settings.autoHide && !isOpen && !isHovered && !copiedToast && !screenshotToast;
-  const isTucked = hiddenByFullscreen || hiddenByChosenApps || tuckedByAutoHide;
+  const shouldTuck = hiddenByFullscreen || hiddenByChosenApps || settings.autoHide;
+  const isTucked =
+    shouldTuck && !isOpen && !isHovered && !copiedToast && !screenshotToast && !toolToast;
 
   const systemPrefersLight =
     typeof window !== 'undefined' &&
@@ -1179,7 +1180,27 @@ export default function App() {
 
   useEffect(() => {
     window.islandAPI?.setOpenState?.(isOpen);
-  }, [isOpen]);
+    const reportRect = () => {
+      const el = shellRef.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      window.islandAPI?.setShellRect?.({
+        left: Math.floor(r.left),
+        top: Math.max(0, Math.floor(r.top)),
+        right: Math.ceil(r.right),
+        bottom: Math.max(8, Math.ceil(r.bottom)),
+      });
+    };
+    reportRect();
+    const t = window.setTimeout(reportRect, 260);
+    const el = shellRef.current;
+    const obs = el ? new ResizeObserver(reportRect) : null;
+    if (el && obs) obs.observe(el);
+    return () => {
+      window.clearTimeout(t);
+      obs?.disconnect();
+    };
+  }, [isOpen, closedWidth, isTucked, settings.islandShape, settings.islandSize, settings.openIslandSize, settings.characterSize]);
 
   useEffect(() => {
     const hasDroppable = (e: DragEvent) =>
@@ -1235,6 +1256,7 @@ export default function App() {
   return (
     <div className="overlay-stage">
       <div
+        ref={shellRef}
         className={`island-shell ${isOpen ? `is-open open-size-${settings.openIslandSize || 'default'}` : copiedToast || screenshotToast || toolToast ? 'is-toast' : ''} shape-${settings.islandShape} ${!isOpen ? `size-${settings.islandSize}` : ''} ${settings.characterSize === 'large' && !isOpen ? 'pill-large' : settings.characterSize === 'small' && !isOpen ? 'pill-small' : ''} ${media?.isPlaying && !isOpen ? `music-${settings.musicBuddy}` : ''} ${isTucked ? 'is-tucked' : ''} ${effectiveLightMode ? 'is-light-surface' : ''} ${isGlassUi ? 'is-glass-ui' : ''} ${isShellDragOver ? 'is-drag-over' : ''}`}
         style={dynamicShellStyle}
         onMouseEnter={handleMouseEnter}

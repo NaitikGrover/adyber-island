@@ -7,6 +7,9 @@ contextBridge.exposeInMainWorld('islandAPI', {
   setOpenState: (open: boolean) => {
     ipcRenderer.send('island:set-open-state', open);
   },
+  setShellRect: (rect: { left: number; top: number; right: number; bottom: number }) => {
+    ipcRenderer.send('island:set-shell-rect', rect);
+  },
   getThemes: () => ipcRenderer.invoke('island:get-themes'),
   getSettings: () => ipcRenderer.invoke('island:get-settings'),
   saveSettings: (settings: Record<string, unknown>) =>

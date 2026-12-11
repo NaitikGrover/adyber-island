@@ -1055,21 +1055,26 @@ function createOverlayWindow(): void {
     const bounds = mainWindow.getBounds();
     const centerX = bounds.x + bounds.width / 2;
     const centerY = bounds.y + 17;
-    const overPill = isIslandOpen
-      ? Math.abs(cursor.x - centerX) <= 370 &&
-        cursor.y >= bounds.y &&
-        cursor.y <= bounds.y + 410
-      : Math.abs(cursor.x - centerX) <= 230 &&
-        cursor.y >= bounds.y &&
-        cursor.y <= bounds.y + 56;
+    const lx = cursor.x - bounds.x;
+    const ly = cursor.y - bounds.y;
+    const overPill = shellRect.valid
+      ? lx >= shellRect.left &&
+        lx <= shellRect.right &&
+        ly >= shellRect.top &&
+        ly <= shellRect.bottom
+      : isIslandOpen
+        ? Math.abs(cursor.x - centerX) <= 320 &&
+          cursor.y >= bounds.y &&
+          cursor.y <= bounds.y + 360
+        : Math.abs(cursor.x - centerX) <= 85 &&
+          cursor.y >= bounds.y &&
+          cursor.y <= bounds.y + 34;
     if (overPill && !inPillHotzone) {
       inPillHotzone = true;
       mainWindow.setIgnoreMouseEvents(false);
     } else if (!overPill && inPillHotzone) {
       inPillHotzone = false;
-      if (rendererIgnoreMouse) {
-        mainWindow.setIgnoreMouseEvents(true, { forward: true });
-      }
+      mainWindow.setIgnoreMouseEvents(true, { forward: true });
     }
     mainWindow.webContents.send('island:cursor-move', {
       dx: cursor.x - centerX,
@@ -1078,15 +1083,14 @@ function createOverlayWindow(): void {
   }, 16);
 }
 
-let rendererIgnoreMouse = true;
 let isIslandOpen = false;
+let shellRect = { left: 0, top: 0, right: 0, bottom: 0, valid: false };
 
 app.whenReady().then(() => {
   // Ensure userData themes directory exists for future 1-click theme installs
   getThemesDir();
 
   ipcMain.on('island:set-ignore-mouse', (_event, ignore: boolean) => {
-    rendererIgnoreMouse = Boolean(ignore);
     if (!mainWindow || mainWindow.isDestroyed()) return;
     mainWindow.setIgnoreMouseEvents(ignore, { forward: true });
   });
@@ -1094,6 +1098,21 @@ app.whenReady().then(() => {
   ipcMain.on('island:set-open-state', (_event, open: boolean) => {
     isIslandOpen = Boolean(open);
   });
+
+  ipcMain.on(
+    'island:set-shell-rect',
+    (_event, rect: { left: number; top: number; right: number; bottom: number }) => {
+      if (rect && typeof rect.left === 'number' && typeof rect.right === 'number') {
+        shellRect = {
+          left: rect.left,
+          top: rect.top,
+          right: rect.right,
+          bottom: rect.bottom,
+          valid: true,
+        };
+      }
+    }
+  );
 
   ipcMain.handle('island:get-themes', () => loadAllThemes());
   ipcMain.handle('island:get-settings', () => readSettings());

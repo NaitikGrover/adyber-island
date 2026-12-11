@@ -195,6 +195,7 @@ declare global {
     islandAPI?: {
       setIgnoreMouseEvents: (ignore: boolean) => void;
       setOpenState?: (open: boolean) => void;
+      setShellRect?: (rect: { left: number; top: number; right: number; bottom: number }) => void;
       getThemes: () => Promise<IslandTheme[]>;
       getSettings: () => Promise<IslandSettings>;
       saveSettings: (settings: Partial<IslandSettings>) => Promise<IslandSettings>;
