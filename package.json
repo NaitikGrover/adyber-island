@@ -11,7 +11,7 @@
   },
   "keywords": [],
   "author": "Naitik Grover",
-  "license": "ISC",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "commonjs",
   "dependencies": {
     "jsqr": "^1.4.0",

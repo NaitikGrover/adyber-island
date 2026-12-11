@@ -7,7 +7,7 @@
 **Dynamic Island Control Center, Quick Launcher, File Shelf & Media HUD for Windows.**
 
 [![Version v1.0.5](https://img.shields.io/badge/Version-v1.0.5-0b0b0e?style=for-the-badge&labelColor=141419&logo=github&logoColor=ffffff)](https://github.com/NaitikGrover/adyber-island/releases)
-[![License: ISC](https://img.shields.io/badge/License-ISC-0b0b0e?style=for-the-badge&labelColor=141419&logo=opensourceinitiative&logoColor=ffffff)](LICENSE)
+[![License: Freeware](https://img.shields.io/badge/License-Freeware-0b0b0e?style=for-the-badge&labelColor=141419&logo=opensourceinitiative&logoColor=ffffff)](LICENSE)
 [![Platform: Windows 10/11](https://img.shields.io/badge/Windows-10%20%2F%2011-0b0b0e?style=for-the-badge&labelColor=141419&logo=windows&logoColor=ffffff)](https://github.com/NaitikGrover/adyber-island/releases)
 [![Electron 45](https://img.shields.io/badge/Electron-45-0b0b0e?style=for-the-badge&labelColor=141419&logo=electron&logoColor=ffffff)](https://www.electronjs.org/)
 [![React 19](https://img.shields.io/badge/React-19-0b0b0e?style=for-the-badge&labelColor=141419&logo=react&logoColor=ffffff)](https://react.dev/)
@@ -115,6 +115,6 @@ npm run dist:win  # Build Windows NSIS installer into release/
 
 <div align="center">
 
-Contributions welcome · [Report a Bug](https://github.com/NaitikGrover/adyber-island/issues) · Licensed under [ISC](LICENSE)
+Contributions & bug reports welcome · [Report a Bug](https://github.com/NaitikGrover/adyber-island/issues) · Free to use, no modification or resale ([LICENSE](LICENSE))
 
 </div>
