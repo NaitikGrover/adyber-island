@@ -1,6 +1,6 @@
 {
   "name": "adyber-island",
-  "version": "1.0.3",
+  "version": "1.0.5",
   "description": "Adyber Island — Dynamic Island Control Center, Media HUD, Clipboard & Snipping Tool for Windows",
   "main": "dist-electron/main.js",
   "scripts": {

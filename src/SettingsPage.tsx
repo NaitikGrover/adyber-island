@@ -324,7 +324,7 @@ export default function SettingsPage() {
           </span>
           <div>
             <div className="settings-brand-name">Adyber Island</div>
-            <div className="settings-brand-ver">v1.0.3 Settings</div>
+            <div className="settings-brand-ver">v1.0.5 Settings</div>
           </div>
         </div>
 
